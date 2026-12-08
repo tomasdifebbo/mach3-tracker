@@ -4,7 +4,16 @@ const assert = require('node:assert/strict');
 const pool = require('../db/pool');
 const { DEFAULT_PLAN_FEATURES, getEffectiveFeatures } = require('../config/constants');
 const { normalizeStr, matchKanbanTitle, autoSyncKanban } = require('../services/kanbanSyncService');
-const { isNightShift, getNightOperator, getDayOperator, applyShiftAllocationRule } = require('../services/shiftService');
+const {
+    isNightShift,
+    isMorningShiftOperator,
+    getNightOperator,
+    getDayOperator,
+    applyShiftAllocationRule,
+    applyMorningShiftAttendanceRule,
+    AUTO_CHECKIN_NOTE,
+    AUTO_CHECKOUT_NOTE
+} = require('../services/shiftService');
 const { isGenericFolderSegment, resolveProjectFolder, sanitizeMach3Timestamp } = require('../services/jobFolderService');
 
 test('getEffectiveFeatures merges overrides safely and handles invalid JSON', () => {
@@ -209,5 +218,121 @@ test('executeReportCycle does not mark sent when SMTP is absent and does not ove
         pool.query = origQuery;
         if (origUser !== undefined) process.env.EMAIL_USER = origUser;
         if (origPass !== undefined) process.env.EMAIL_PASS = origPass;
+    }
+});
+
+test('applyMorningShiftAttendanceRule auto-checks-in morning shift at 08:00 and checks-out at 19:00 without overriding falta or early exit', async () => {
+    const origQuery = pool.query;
+    const updates = [];
+    const inserts = [];
+
+    try {
+        assert.equal(isMorningShiftOperator('Manhã'), true);
+        assert.equal(isMorningShiftOperator('manha'), true);
+        assert.equal(isMorningShiftOperator('Noite'), false);
+        assert.equal(isMorningShiftOperator('Tarde'), false);
+
+        // Scenario 1: 08:05 BRT — op 1 has no log today (should auto check-in at 08:00);
+        // op 2 was already marked falta today at 08:00 (must NOT be overridden).
+        const at0805 = new Date('2026-12-09T08:05:00-03:00');
+        const expected0800Iso = new Date('2026-12-09T08:00:00-03:00').toISOString();
+
+        pool.query = async (sql, params = []) => {
+            if (sql.includes('FROM operators') && sql.includes('"userId" = $1')) {
+                return {
+                    rows: [
+                        { id: 1, name: 'Italo', shift: 'Manhã', status: 'fim_expediente', location: 'Fim de Expediente (19:00)' },
+                        { id: 2, name: 'Tomas', shift: 'Manhã', status: 'falta', location: 'Falta' },
+                        { id: 7, name: 'Brenno', shift: 'Noite', status: 'ausente', location: 'Fora do Turno' }
+                    ]
+                };
+            }
+            if (sql.includes('FROM operator_time_logs') && sql.includes('start_time >= $3')) {
+                const opId = params[1];
+                if (opId === 1) return { rows: [] };
+                if (opId === 2) return { rows: [{ id: 500, status: 'falta', start_time: expected0800Iso }] };
+                return { rows: [] };
+            }
+            if (sql.includes('FROM operator_time_logs') && sql.includes('end_time IS NULL')) {
+                return { rows: [] };
+            }
+            if (sql.startsWith('UPDATE operators')) {
+                updates.push({ sql, params });
+                return { rows: [], rowCount: 1 };
+            }
+            if (sql.startsWith('INSERT INTO operator_time_logs')) {
+                inserts.push({ sql, params });
+                return { rows: [{ id: 999 }], rowCount: 1 };
+            }
+            return { rows: [], rowCount: 0 };
+        };
+
+        await applyMorningShiftAttendanceRule(1, at0805);
+
+        assert.equal(updates.length, 1);
+        assert.equal(updates[0].params[0], 'disponivel');
+        assert.equal(updates[0].params[2], 1);
+        assert.equal(inserts.length, 1);
+        assert.equal(inserts[0].params[1], 1);
+        assert.equal(inserts[0].params[3], 'disponivel');
+        assert.equal(inserts[0].params[5], expected0800Iso);
+        assert.equal(inserts[0].params[6], AUTO_CHECKIN_NOTE);
+
+        // Scenario 2: 19:05 BRT — op 1 is still disponivel (should auto check-out at 19:00);
+        // op 2 already exited early at 18:00 (fim_expediente) and op 3 was falta (both untouched).
+        updates.length = 0;
+        inserts.length = 0;
+        const closedLogs = [];
+        const at1905 = new Date('2026-12-09T19:05:00-03:00');
+        const expected1900Iso = new Date('2026-12-09T19:00:00-03:00').toISOString();
+
+        pool.query = async (sql, params = []) => {
+            if (sql.includes('FROM operators') && sql.includes('"userId" = $1')) {
+                return {
+                    rows: [
+                        { id: 1, name: 'Italo', shift: 'Manhã', status: 'disponivel', location: 'Na Fábrica' },
+                        { id: 2, name: 'Tomas', shift: 'Manhã', status: 'fim_expediente', location: 'Fim de Expediente' },
+                        { id: 3, name: 'Brenno Dia', shift: 'Manhã', status: 'falta', location: 'Falta' }
+                    ]
+                };
+            }
+            if (sql.includes('FROM operator_time_logs') && sql.includes('start_time >= $3')) {
+                return { rows: [] };
+            }
+            if (sql.includes('FROM operator_time_logs') && sql.includes('end_time IS NULL')) {
+                if (params[1] === 1) {
+                    return { rows: [{ id: 801, start_time: expected0800Iso, status: 'disponivel', job_id: null }] };
+                }
+                return { rows: [] };
+            }
+            if (sql.startsWith('UPDATE operator_time_logs SET end_time')) {
+                closedLogs.push(params);
+                return { rows: [], rowCount: 1 };
+            }
+            if (sql.startsWith('UPDATE operators')) {
+                updates.push({ sql, params });
+                return { rows: [], rowCount: 1 };
+            }
+            if (sql.startsWith('INSERT INTO operator_time_logs')) {
+                inserts.push({ sql, params });
+                return { rows: [{ id: 1000 }], rowCount: 1 };
+            }
+            return { rows: [], rowCount: 0 };
+        };
+
+        await applyMorningShiftAttendanceRule(1, at1905);
+
+        assert.equal(closedLogs.length, 1);
+        assert.equal(closedLogs[0][0], expected1900Iso);
+        assert.equal(closedLogs[0][1], 660); // 08:00 -> 19:00 = 11h = 660 min
+        assert.equal(updates.length, 1);
+        assert.equal(updates[0].params[0], 'fim_expediente');
+        assert.equal(updates[0].params[2], 1);
+        assert.equal(inserts.length, 1);
+        assert.equal(inserts[0].params[3], 'fim_expediente');
+        assert.equal(inserts[0].params[5], expected1900Iso);
+        assert.equal(inserts[0].params[6], AUTO_CHECKOUT_NOTE);
+    } finally {
+        pool.query = origQuery;
     }
 });

@@ -2,7 +2,7 @@ const express = require('express');
 const pool = require('../db/pool');
 const { SEED_CHECKLIST_ITEMS } = require('../config/checklistSeeds');
 const { authenticateToken } = require('../middleware/auth');
-const { isNightShift, getNightOperator, getDayOperator, applyShiftAllocationRule } = require('../services/shiftService');
+const { isNightShift, getNightOperator, getDayOperator, applyShiftAllocationRule, AUTO_CHECKIN_NOTE } = require('../services/shiftService');
 const { syncJobToTimeline } = require('../services/kanbanSyncService');
 
 const router = express.Router();
@@ -203,19 +203,21 @@ router.delete('/api/operators/:id', authenticateToken, async (req, res) => {
 
 router.patch('/api/operators/:id/status', authenticateToken, async (req, res) => {
     const { status, location, kanban_task_id, kanban_title, notes } = req.body;
-    const validStatuses = ['disponivel', 'externo', 'outro_setor', 'almoco', 'limpeza', 'ausente', 'fim_expediente'];
+    const validStatuses = ['disponivel', 'externo', 'outro_setor', 'almoco', 'limpeza', 'ausente', 'falta', 'fim_expediente'];
     if (!validStatuses.includes(status)) {
-        return res.status(400).json({ error: 'Status inválido. Use: disponivel, externo, outro_setor, almoco, limpeza, ausente, fim_expediente' });
+        return res.status(400).json({ error: 'Status inválido. Use: disponivel, externo, outro_setor, almoco, limpeza, ausente, falta, fim_expediente' });
     }
     try {
         const opResult = await pool.query('SELECT * FROM operators WHERE id = $1 AND "userId" = $2', [req.params.id, req.user.id]);
         if (opResult.rowCount === 0) return res.status(404).json({ error: 'Operador não encontrado' });
         const operator = opResult.rows[0];
 
+        const resolvedLocation = location || (status === 'falta' ? 'Falta' : (status === 'fim_expediente' ? 'Fim de Expediente' : ''));
+
         // 1. Update status in operators table
         await pool.query(
             'UPDATE operators SET status = $1, location = $2 WHERE id = $3 AND "userId" = $4',
-            [status, location || '', req.params.id, req.user.id]
+            [status, resolvedLocation, req.params.id, req.user.id]
         );
 
         // 2. Close any open log for this operator
@@ -225,7 +227,16 @@ router.patch('/api/operators/:id/status', authenticateToken, async (req, res) =>
         )).rows;
 
         const now = new Date();
+        let newLogStartIso = now.toISOString();
+
         for (const log of openLogs) {
+            // Se o encarregado marcou FALTA no primeiro período sobre a presença automática das 08:00,
+            // substitui o log automático para não contabilizar horas trabalhadas indevidas.
+            if (status === 'falta' && log.status === 'disponivel' && !log.job_id && log.notes === AUTO_CHECKIN_NOTE) {
+                newLogStartIso = new Date(log.start_time).toISOString();
+                await pool.query('DELETE FROM operator_time_logs WHERE id = $1 AND "userId" = $2', [log.id, req.user.id]);
+                continue;
+            }
             const startDt = new Date(log.start_time);
             const durMin = Math.max(0.1, (now - startDt) / 60000);
             await pool.query(
@@ -244,15 +255,15 @@ router.patch('/api/operators/:id/status', authenticateToken, async (req, res) =>
                 operator.id,
                 operator.name,
                 status,
-                location || status,
+                resolvedLocation || status,
                 kanban_task_id || null,
                 kanban_title || null,
                 notes || null,
-                now.toISOString()
+                newLogStartIso
             ]
         );
 
-        res.json({ success: true, operator: { ...operator, status, location }, newLog: newLogResult.rows[0] });
+        res.json({ success: true, operator: { ...operator, status, location: resolvedLocation }, newLog: newLogResult.rows[0] });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -262,6 +273,8 @@ router.get('/api/operators/time-logs', authenticateToken, async (req, res) => {
     try {
         const userId = req.user.id;
         const { date } = req.query;
+
+        await applyShiftAllocationRule(userId, { throttleMs: 30000 });
 
         // Auto-reconcile (multi-machine safe via job_id):
         // 1) Se algum log com job_id ficou em aberto mas o job já finalizou (ex: closeStaleJobs), fecha o log com o mesmo end_time do job

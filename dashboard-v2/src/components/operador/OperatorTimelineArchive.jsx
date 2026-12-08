@@ -108,7 +108,7 @@ export function OperatorTimelineArchive({
             const filteredOps = filterOperator === 'all' ? operatorsList : operatorsList.filter(op => op.id === filterOperator);
             const summaryData = filteredOps.map(op => {
               const opLogs = archiveLogs.filter(l => matchesOperatorLog(l, op));
-              const activeLogsOnly = opLogs.filter(l => (l.status || 'disponivel') !== 'ausente' && l.status !== 'fim_expediente');
+              const activeLogsOnly = opLogs.filter(l => (l.status || 'disponivel') !== 'ausente' && l.status !== 'falta' && l.status !== 'fim_expediente');
               const totalMinutes = calcMergedWorkedMinutes(opLogs);
               const daysWorked = new Set(activeLogsOnly.map(l => getLogLocalDateStr(l.start_time))).size;
               const statusBreakdown = {};
@@ -117,7 +117,7 @@ export function OperatorTimelineArchive({
               }
               opLogs.forEach(l => {
                 const st = l.status || 'disponivel';
-                if (st === 'disponivel' || st === 'ausente' || st === 'fim_expediente') return;
+                if (st === 'disponivel' || st === 'ausente' || st === 'falta' || st === 'fim_expediente') return;
                 const dur = l.duration_minutes || (l.end_time ? (new Date(l.end_time) - new Date(l.start_time)) / 60000 : 0);
                 statusBreakdown[st] = (statusBreakdown[st] || 0) + dur;
               });

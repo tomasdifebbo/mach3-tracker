@@ -135,6 +135,7 @@ test('operadorUtils formats durations, matches logs, and merges overlapping shif
     { status: 'externo',    start_time: '2026-06-15T12:00:00Z', end_time: '2026-06-15T12:30:00Z' }, // +30m = 120m
     { status: 'almoco',     start_time: '2026-06-15T11:30:00Z', end_time: '2026-06-15T12:00:00Z' }, // excluded
     { status: 'ausente',    start_time: '2026-06-15T13:00:00Z', end_time: '2026-06-15T14:00:00Z' }, // excluded
+    { status: 'falta',      start_time: '2026-06-15T14:00:00Z', end_time: '2026-06-15T18:00:00Z' }, // excluded
     { status: 'fim_expediente', start_time: '2026-06-15T18:00:00Z', end_time: '2026-06-15T19:00:00Z' } // excluded
   ]);
   assert.equal(Math.round(workedMin), 120);

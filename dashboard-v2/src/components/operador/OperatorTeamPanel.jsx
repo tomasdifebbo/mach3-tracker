@@ -1,5 +1,5 @@
 import React from 'react';
-import { Clock, RefreshCw, ChevronDown, Users } from 'lucide-react';
+import { Clock, RefreshCw, ChevronDown, Users, LogOut, UserX } from 'lucide-react';
 import { formatDuration, matchesOperatorLog, OPERATOR_STATUS_CONFIG } from './operadorUtils';
 
 export function OperatorTeamPanel({
@@ -12,10 +12,15 @@ export function OperatorTeamPanel({
       {/* Painel Equipe Hoje */}
       {operatorsList.length > 0 && (
         <div className="glass p-5 md:p-6 rounded-3xl border border-white/10 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-black uppercase tracking-wider text-purple-300 flex items-center gap-2">
-              <Users size={16} /> Equipe Hoje
-            </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-black uppercase tracking-wider text-purple-300 flex items-center gap-2">
+                <Users size={16} /> Equipe Hoje
+              </h3>
+              <span className="text-[10px] font-bold text-accent-cyan bg-accent-cyan/10 px-2.5 py-0.5 rounded-full border border-accent-cyan/20">
+                ⏰ Turno Manhã: 08:00–19:00 automático
+              </span>
+            </div>
             <div className="flex items-center gap-3">
               <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-full border border-emerald-500/20">
                 ✅ {availableOperators.length} disponíveis
@@ -30,9 +35,12 @@ export function OperatorTeamPanel({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
             {operatorsList.map(op => {
-              const st = OPERATOR_STATUS_CONFIG[op.status || 'disponivel'];
-              const StatusIcon = st.icon;
-              const isAvailable = (op.status || 'disponivel') === 'disponivel';
+              const currentStatus = op.status || 'disponivel';
+              const st = OPERATOR_STATUS_CONFIG[currentStatus] || OPERATOR_STATUS_CONFIG.disponivel;
+              const isAvailable = currentStatus === 'disponivel';
+              const isOffDuty = currentStatus === 'fim_expediente' || currentStatus === 'ausente' || currentStatus === 'falta';
+              const isOwnCard = op.name && operatorName && op.name.trim().toLowerCase() === operatorName.trim().toLowerCase();
+              const canMarkExit = !isOffDuty && (isManagerOrEncarregado || isOwnCard);
               
               // Check if operator is currently assigned to a machine
               const assignedRouter = routers.find(r => r.operator_name && r.operator_name.toLowerCase() === op.name.toLowerCase());
@@ -63,9 +71,9 @@ export function OperatorTeamPanel({
 
                   {/* Status Selector */}
                   <div className="mt-3 relative flex items-center gap-1.5">
-                    <div className="flex-1">
+                    <div className="flex-1 relative">
                       <select
-                        value={op.status || 'disponivel'}
+                        value={currentStatus}
                         onChange={(e) => {
                           handleStatusSelect(op, e.target.value);
                         }}
@@ -76,21 +84,50 @@ export function OperatorTeamPanel({
                         <option value="limpeza" className="bg-zinc-900 text-white">🧹 Limpeza e Manutenção do Setor</option>
                         <option value="externo" className="bg-zinc-900 text-white">🟡 Serviço Externo</option>
                         <option value="outro_setor" className="bg-zinc-900 text-white">🔵 Outro Setor da Fábrica</option>
-                        <option value="fim_expediente" className="bg-zinc-900 text-white">🏁 Fim de Expediente (Foi Embora)</option>
+                        <option value="fim_expediente" className="bg-zinc-900 text-white">🏁 Fim de Expediente (Saída)</option>
+                        {(isManagerOrEncarregado || currentStatus === 'falta') && (
+                          <option value="falta" className="bg-zinc-900 text-red-300">❌ Falta</option>
+                        )}
                         <option value="ausente" className="bg-zinc-900 text-white">⚫ Folga / Ausente</option>
                       </select>
+                      <ChevronDown size={12} className={`absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none ${st.color}`} />
                     </div>
-                    {(!op.status || op.status === 'disponivel') && (
+                    {isAvailable && (
                       <button
                         onClick={() => handleStatusSelect(op, 'disponivel')}
                         title="Trocar Projeto / Nova O.S."
-                        className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-xl px-2.5 py-1.5 hover:bg-emerald-500/30 hover:scale-105 transition-all flex items-center justify-center shrink-0"
+                        className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-xl px-2.5 py-1.5 hover:bg-emerald-500/30 hover:scale-105 transition-all flex items-center justify-center shrink-0 cursor-pointer"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
                       </button>
                     )}
-                    <ChevronDown size={12} className={`absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none ${st.color}`} />
                   </div>
+
+                  {/* Ações Rápidas: Dar Saída (sem última hora extra) e Falta (Encarregado) */}
+                  {(canMarkExit || (isManagerOrEncarregado && currentStatus !== 'falta')) && (
+                    <div className="mt-2 flex items-center gap-1.5">
+                      {canMarkExit && (
+                        <button
+                          type="button"
+                          onClick={() => handleStatusSelect(op, 'fim_expediente')}
+                          title="Dar saída antecipada (caso não faça a última hora extra até 19:00)"
+                          className="flex-1 px-2.5 py-1.5 rounded-xl bg-purple-500/15 hover:bg-purple-500/30 text-purple-300 border border-purple-500/30 text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1 transition-all cursor-pointer"
+                        >
+                          <LogOut size={12} /> Dar Saída
+                        </button>
+                      )}
+                      {isManagerOrEncarregado && currentStatus !== 'falta' && (
+                        <button
+                          type="button"
+                          onClick={() => handleStatusSelect(op, 'falta')}
+                          title="Marcar falta no primeiro período (Encarregado)"
+                          className="px-2.5 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/30 text-red-400 border border-red-500/30 text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1 transition-all cursor-pointer"
+                        >
+                          <UserX size={12} /> Falta
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

@@ -1,4 +1,4 @@
-import { CheckCircle2, ExternalLink, Building2, Utensils, Sparkles, LogOut, Moon } from 'lucide-react';
+import { CheckCircle2, ExternalLink, Building2, Utensils, Sparkles, LogOut, Moon, UserX } from 'lucide-react';
 
 export const formatDuration = (minutes) => {
   if (minutes === null || minutes === undefined) return "00:00:00";
@@ -38,7 +38,7 @@ export const calcMergedWorkedMinutes = (logsArr) => {
   const nowTs = Date.now();
   for (const l of logsArr) {
     const st = l.status || 'disponivel';
-    if (st === 'ausente' || st === 'fim_expediente' || st === 'almoco') continue;
+    if (st === 'ausente' || st === 'falta' || st === 'fim_expediente' || st === 'almoco') continue;
     if (!l.start_time) continue;
     const sMs = new Date(l.start_time).getTime();
     const eMs = l.end_time ? new Date(l.end_time).getTime() : nowTs;
@@ -91,5 +91,6 @@ export const OPERATOR_STATUS_CONFIG = {
   almoco:         { label: 'Horário de Almoço', color: 'text-orange-400', bg: 'bg-orange-500/15', border: 'border-orange-500/30', icon: Utensils, dot: 'bg-orange-400' },
   limpeza:        { label: 'Limpeza e Manutenção', color: 'text-cyan-400', bg: 'bg-cyan-500/15', border: 'border-cyan-500/30', icon: Sparkles, dot: 'bg-cyan-400' },
   fim_expediente: { label: 'Fim de Expediente', color: 'text-purple-400', bg: 'bg-purple-500/15', border: 'border-purple-500/30', icon: LogOut, dot: 'bg-purple-400' },
+  falta:          { label: 'Falta', color: 'text-red-400', bg: 'bg-red-500/15', border: 'border-red-500/30', icon: UserX, dot: 'bg-red-500' },
   ausente:        { label: 'Folga / Ausente', color: 'text-zinc-400', bg: 'bg-zinc-500/15', border: 'border-zinc-500/30', icon: Moon, dot: 'bg-zinc-500' }
 };

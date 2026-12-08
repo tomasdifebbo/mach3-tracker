@@ -534,7 +534,7 @@ export function generateProductionReport({ jobs = [], user = {}, filterType = 'a
     const availCount = operators.filter(op => (op.status || 'disponivel') === 'disponivel').length;
     const externalCount = operators.filter(op => op.status === 'externo').length;
     const otherSectorCount = operators.filter(op => op.status === 'outro_setor').length;
-    const absentCount = operators.filter(op => op.status === 'ausente').length;
+    const absentCount = operators.filter(op => op.status === 'ausente' || op.status === 'falta').length;
     doc.text(`${operators.length} operadores | ${availCount} na fabrica | Gerado em: ${now.toLocaleDateString('pt-BR')} as ${now.toLocaleTimeString('pt-BR')}`, pageWidth - 20, 18, { align: 'right' });
 
     // Summary KPI cards for operators
@@ -547,7 +547,7 @@ export function generateProductionReport({ jobs = [], user = {}, filterType = 'a
       { label: 'NA FABRICA', value: `${availCount}`, color: [16, 185, 129] },
       { label: 'SERVICO EXTERNO', value: `${externalCount}`, color: [245, 158, 11] },
       { label: 'OUTRO SETOR', value: `${otherSectorCount}`, color: [59, 130, 246] },
-      { label: 'FOLGA / AUSENTE', value: `${absentCount}`, color: [113, 113, 122] },
+      { label: 'FALTA / AUSENTE', value: `${absentCount}`, color: [239, 68, 68] },
     ];
 
     opKpis.forEach((kpi, i) => {
@@ -573,6 +573,7 @@ export function generateProductionReport({ jobs = [], user = {}, filterType = 'a
       almoco: 'HORARIO DE ALMOCO',
       limpeza: 'LIMPEZA E MANUTENCAO DO SETOR',
       fim_expediente: 'FIM DO EXPEDIENTE (SAIDA)',
+      falta: 'FALTA',
       ausente: 'FOLGA / AUSENTE'
     };
 
@@ -585,8 +586,8 @@ export function generateProductionReport({ jobs = [], user = {}, filterType = 'a
 
     // Sort: unavailable first (externo, outro_setor, ausente), then available
     const sortedOps = [...operators].sort((a, b) => {
-      const order = { ausente: 0, externo: 1, outro_setor: 2, disponivel: 3 };
-      return (order[a.status || 'disponivel'] || 3) - (order[b.status || 'disponivel'] || 3);
+      const order = { falta: 0, ausente: 1, externo: 2, outro_setor: 3, disponivel: 4 };
+      return (order[a.status || 'disponivel'] ?? 4) - (order[b.status || 'disponivel'] ?? 4);
     });
 
     autoTable(doc, {
@@ -638,6 +639,8 @@ export function generateProductionReport({ jobs = [], user = {}, filterType = 'a
             data.cell.styles.textColor = [245, 158, 11]; // amber
           } else if (val.includes('OUTRO SETOR')) {
             data.cell.styles.textColor = [59, 130, 246]; // blue
+          } else if (val.includes('FALTA')) {
+            data.cell.styles.textColor = [239, 68, 68]; // red
           } else if (val.includes('FOLGA') || val.includes('AUSENTE')) {
             data.cell.styles.textColor = [113, 113, 122]; // zinc
           } else {
@@ -679,6 +682,7 @@ export function generateProductionReport({ jobs = [], user = {}, filterType = 'a
       almoco: 'ALMOCO',
       limpeza: 'LIMPEZA E MANUTENCAO',
       fim_expediente: 'FIM DO EXPEDIENTE',
+      falta: 'FALTA',
       ausente: 'FOLGA / AUSENTE'
     };
 

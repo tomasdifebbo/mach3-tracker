@@ -513,6 +513,69 @@ test('Express API server route integration suite', async (t) => {
         assert.deepEqual(capturedParams, [5, 200, 15]);
     });
 
+    await t.test('PATCH /api/operators/:id/status accepts falta and replaces auto 08:00 check-in without counting worked hours', async () => {
+        const tenantToken = jwt.sign({ id: 5, email: 'encarregado@teste.com', role: 'user' }, JWT_SECRET, { expiresIn: '1h' });
+        const autoStartIso = '2026-12-09T11:00:00.000Z'; // 08:00 BRT
+        const deletedIds = [];
+        let insertedLogParams = null;
+
+        pool.query = async (sql, params = []) => {
+            if (sql.includes('SELECT * FROM operators WHERE id = $1')) {
+                return { rows: [{ id: 1, name: 'Italo', shift: 'Manhã', status: 'disponivel', location: 'Na Fábrica' }], rowCount: 1 };
+            }
+            if (sql.includes('SELECT * FROM operator_time_logs WHERE operator_id = $1') && sql.includes('end_time IS NULL')) {
+                return {
+                    rows: [{
+                        id: 700,
+                        operator_id: 1,
+                        status: 'disponivel',
+                        location: 'Na Fábrica',
+                        start_time: autoStartIso,
+                        end_time: null,
+                        job_id: null,
+                        notes: 'Presença automática do Turno Manhã (08:00)'
+                    }],
+                    rowCount: 1
+                };
+            }
+            if (sql.includes('DELETE FROM operator_time_logs WHERE id = $1')) {
+                deletedIds.push(params[0]);
+                return { rows: [], rowCount: 1 };
+            }
+            if (sql.includes('INSERT INTO operator_time_logs')) {
+                insertedLogParams = params;
+                return {
+                    rows: [{
+                        id: 701,
+                        operator_id: params[1],
+                        operator_name: params[2],
+                        status: params[3],
+                        location: params[4],
+                        start_time: params[8]
+                    }],
+                    rowCount: 1
+                };
+            }
+            return { rows: [], rowCount: 1 };
+        };
+
+        const res = await fetch(`${baseUrl}/api/operators/1/status`, {
+            method: 'PATCH',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${tenantToken}`
+            },
+            body: JSON.stringify({ status: 'falta', location: 'Falta' })
+        });
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.success, true);
+        assert.equal(body.operator.status, 'falta');
+        assert.deepEqual(deletedIds, [700]);
+        assert.equal(insertedLogParams[3], 'falta');
+        assert.equal(insertedLogParams[8], autoStartIso);
+    });
+
     await t.test('POST /api/auth/login triggers 429 rate limiting after excessive requests', async () => {
         authRoutes.rateLimiters.authLimiter.reset();
         pool.query = async () => ({ rows: [], rowCount: 0 });
