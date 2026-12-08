@@ -44,8 +44,8 @@ test('Express API server route integration suite', async (t) => {
         await new Promise((resolve) => server.close(resolve));
     });
 
-    await t.test('registers all 106 modular Express routes', () => {
-        assert.equal(countExpressRoutes(app), 106);
+    await t.test('registers all 107 modular Express routes', () => {
+        assert.equal(countExpressRoutes(app), 107);
     });
 
     await t.test('GET /health responds 200 OK with security headers and strict CORS', async () => {
@@ -127,7 +127,9 @@ test('Express API server route integration suite', async (t) => {
                         costPerHour: 50,
                         plannedHours: 8,
                         gerente_pin: '1234',
-                        supervisor_pin: null
+                        supervisor_pin: null,
+                        smtp_user: 'oficina@gmail.com',
+                        smtp_pass: 'supersecretpass'
                     }]
                 };
             }
@@ -148,6 +150,9 @@ test('Express API server route integration suite', async (t) => {
         assert.equal(me.plan, 'starter');
         assert.equal(me.has_gerente_pin, true);
         assert.equal(me.gerente_pin, undefined);
+        assert.equal(me.smtp_configured, true);
+        assert.equal(me.smtp_user, 'oficina@gmail.com');
+        assert.equal(me.smtp_pass, undefined);
     });
 
     await t.test('POST /api/auth/register validates email and password rules', async () => {

@@ -1,0 +1,53 @@
+{
+  "name": "mach3-tracker-desktop",
+  "version": "1.0.0",
+  "description": "MACH3 Tracker SaaS — App Desktop Windows com Assistente de Pastas e Automação CNC",
+  "main": "main.js",
+  "author": "MACH3 Tracker",
+  "private": true,
+  "scripts": {
+    "sync-web": "node scripts/sync-web.js",
+    "build:web": "npm --prefix ../dashboard-v2 run build && npm run sync-web",
+    "start": "electron .",
+    "dev": "node scripts/dev.js",
+    "pack": "npm run build:web && electron-builder --dir",
+    "dist": "npm run build:web && electron-builder --win nsis"
+  },
+  "build": {
+    "appId": "com.mach3tracker.desktop",
+    "productName": "MACH3 Tracker",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "services/**/*",
+      "assets/**/*",
+      "web/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "MACH3 Tracker"
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  }
+}

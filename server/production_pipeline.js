@@ -704,10 +704,10 @@ function unscopeFileKey(userId, storedKey) {
 }
 
 /**
- * Classifica execuções concluídas de um mesmo arquivo G-Code comparando o tempo de corte
- * com o tempo médio do corte anterior (ou tempo estimado de referência quando ainda não há corte completo).
- * Cortes abortados precocemente (Stop & Reload / erro na operação) abaixo de 55% do tempo médio
- * NÃO incrementam a contagem de lote (2x, 3x, 4x) e são sinalizados em errorExecs.
+ * Classifica execuções concluídas de um mesmo arquivo comparando a duração real
+ * com o tempo previsto do corte (estimated_minutes, ou tempo de referência quando ausente).
+ * Regra: se o corte demorar mais de 80% do tempo previsto (dur > previsto * 0.80),
+ * conta +1 unidade válida; caso contrário, é marcado como Erro (isOpError: true) e não conta unidade.
  */
 function classifyFileExecutions(execs = [], estimatedMinutes = null) {
     if (!Array.isArray(execs) || execs.length === 0) {
@@ -723,30 +723,23 @@ function classifyFileExecutions(execs = [], estimatedMinutes = null) {
         return 0;
     };
 
+    const getRealEst = (j) => {
+        const e = parseFloat(j?.estimated_minutes) || 0;
+        if (e <= 0) return 0;
+        const isLaser = String(j?.router_name || '').toLowerCase().includes('laser');
+        if (isLaser && Math.abs(e - 5.5) < 0.01) return 0;
+        return e;
+    };
+
     const chronological = [...execs].sort(
         (a, b) => new Date(a.start_time || 0).getTime() - new Date(b.start_time || 0).getTime()
     );
 
-    const jobEst = chronological.map(j => parseFloat(j.estimated_minutes) || 0).find(v => v > 0 && v !== 5.5) || 0;
-    const est = parseFloat(estimatedMinutes) || jobEst || 0;
+    const passedEst = parseFloat(estimatedMinutes) || 0;
+    const groupEst = chronological.map(getRealEst).find(v => v > 0) || 0;
+    const fallbackEst = passedEst > 0 ? passedEst : groupEst;
     const durs = chronological.map(getDur).filter(d => d > 0);
     const maxDur = durs.length > 0 ? Math.max(...durs) : 0;
-
-    let initialRef = est > 0 ? est : maxDur;
-    if (durs.length > 0) {
-        const minSubstantive = est > 0 ? Math.min(est * 0.45, Math.max(maxDur * 0.55, 2.0)) : maxDur * 0.55;
-        const substantive = durs.filter(d => d >= minSubstantive && (est <= 0 || d >= est * 0.45 || maxDur >= 10));
-        if (substantive.length > 0) {
-            const validCandidates = est > 0
-                ? substantive.filter(d => d >= est * 0.45)
-                : substantive;
-            if (validCandidates.length > 0) {
-                initialRef = validCandidates[0];
-            } else if (maxDur >= 10 && substantive.length >= 2) {
-                initialRef = substantive[0];
-            }
-        }
-    }
 
     const validExecs = [];
     const errorExecs = [];
@@ -754,17 +747,23 @@ function classifyFileExecutions(execs = [], estimatedMinutes = null) {
 
     for (const job of chronological) {
         const dur = getDur(job);
-        const currentRef = validDurs.length > 0
-            ? (validDurs.reduce((a, b) => a + b, 0) / validDurs.length)
-            : initialRef;
+        const runEst = getRealEst(job);
+        const expectedRef = runEst > 0
+            ? runEst
+            : (fallbackEst > 0
+                ? fallbackEst
+                : (validDurs.length > 0
+                    ? (validDurs.reduce((a, b) => a + b, 0) / validDurs.length)
+                    : maxDur));
 
-        const isShortError = currentRef > 1.5 && dur < currentRef * 0.55;
+        const isValid = expectedRef > 0 ? (dur > expectedRef * 0.80) : (dur > 0);
 
-        if (isShortError) {
+        if (!isValid) {
             errorExecs.push({
                 ...job,
                 duration_minutes: Math.round(dur * 100) / 100,
-                expected_minutes: Math.round(currentRef * 10) / 10,
+                expected_minutes: Math.round(expectedRef * 10) / 10,
+                quantity: 0,
                 isOpError: true
             });
         } else {
@@ -778,7 +777,7 @@ function classifyFileExecutions(execs = [], estimatedMinutes = null) {
 
     const avgValidMinutes = validDurs.length > 0
         ? Math.round((validDurs.reduce((a, b) => a + b, 0) / validDurs.length) * 10) / 10
-        : (Math.round(initialRef * 10) / 10);
+        : (Math.round((fallbackEst || maxDur) * 10) / 10);
 
     return { validExecs, errorExecs, avgValidMinutes };
 }
@@ -929,24 +928,52 @@ function calculateDynamicBatches(dbJobs = [], completedFilesMap = {}, customBatc
 }
 
 const pipelineCache = new Map();
-const CACHE_TTL_MS = 4000; // 4s para atualização rápida e tempo real
+const inFlightPipelines = new Map();
+const cacheEpochs = new Map();
+const lastSnapshotSaveTs = new Map();
+const CACHE_TTL_MS = 10000; // 10s cache pós-conclusão; invalidação explícita limpa imediatamente
+const SNAPSHOT_SAVE_INTERVAL_MS = 30000;
 
 function invalidatePipelineCache(userId = null) {
     if (userId !== null && userId !== undefined) {
-        pipelineCache.delete(String(userId));
+        const key = String(userId);
+        pipelineCache.delete(key);
+        cacheEpochs.set(key, (cacheEpochs.get(key) || 0) + 1);
     } else {
         pipelineCache.clear();
+        for (const k of cacheEpochs.keys()) {
+            cacheEpochs.set(k, (cacheEpochs.get(k) || 0) + 1);
+        }
     }
 }
 
 async function getProductionPipeline(pool, forceRefresh = false, options = {}) {
     const userId = Number(options?.userId || 1) || 1;
     const cacheKey = String(userId);
-    const now = Date.now();
     const cachedEntry = pipelineCache.get(cacheKey);
-    if (!forceRefresh && cachedEntry && (now - cachedEntry.ts < CACHE_TTL_MS)) {
+    if (!forceRefresh && cachedEntry && (Date.now() - cachedEntry.ts < CACHE_TTL_MS)) {
         return cachedEntry.data;
     }
+
+    // Evita múltiplos scans simultâneos quando o frontend faz polling a cada 4s
+    const existingFlight = inFlightPipelines.get(cacheKey);
+    if (existingFlight && (!forceRefresh || existingFlight.isForce)) {
+        return existingFlight.promise;
+    }
+
+    const startEpoch = cacheEpochs.get(cacheKey) || 0;
+    const runPromise = computeProductionPipeline(pool, userId, cacheKey, startEpoch)
+        .finally(() => {
+            if (inFlightPipelines.get(cacheKey)?.promise === runPromise) {
+                inFlightPipelines.delete(cacheKey);
+            }
+        });
+
+    inFlightPipelines.set(cacheKey, { promise: runPromise, isForce: Boolean(forceRefresh) });
+    return runPromise;
+}
+
+async function computeProductionPipeline(pool, userId, cacheKey, startEpoch) {
 
     // 0. Carregar configuração multi-tenant e operadores do tenant
     let tenantUser = {};
@@ -1799,7 +1826,9 @@ async function getProductionPipeline(pool, forceRefresh = false, options = {}) {
                     gcodeFeitos,
                     updatedAt: new Date().toISOString()
                 };
-                pipelineCache.set(cacheKey, { data: snapResult, ts: now });
+                if ((cacheEpochs.get(cacheKey) || 0) === startEpoch) {
+                    pipelineCache.set(cacheKey, { data: snapResult, ts: Date.now() });
+                }
                 return snapResult;
             } catch (err) {
                 console.error('Error processing snapshot in getProductionPipeline:', err);
@@ -2286,18 +2315,22 @@ async function getProductionPipeline(pool, forceRefresh = false, options = {}) {
         gcodeFeitos: allGcodeFeitos,
         updatedAt: new Date().toISOString()
     };
-    pipelineCache.set(cacheKey, { data: result, ts: now });
+    if ((cacheEpochs.get(cacheKey) || 0) === startEpoch) {
+        pipelineCache.set(cacheKey, { data: result, ts: Date.now() });
+    }
 
-    // Salva automaticamente no PostgreSQL para sincronizar em tempo real por tenant
+    // Salva em background (throttled a cada 30s) sem travar a resposta HTTP do painel
     if (scannedFromDisk) {
-        try {
-            await pool.query(`
+        const lastSaved = lastSnapshotSaveTs.get(cacheKey) || 0;
+        if (Date.now() - lastSaved >= SNAPSHOT_SAVE_INTERVAL_MS) {
+            lastSnapshotSaveTs.set(cacheKey, Date.now());
+            pool.query(`
                 INSERT INTO pipeline_live_snapshot (id, snapshot_data, updated_at)
                 VALUES ($1, $2, CURRENT_TIMESTAMP)
                 ON CONFLICT (id) DO UPDATE SET snapshot_data = EXCLUDED.snapshot_data, updated_at = CURRENT_TIMESTAMP
-            `, [userId, JSON.stringify(result)]);
-        } catch (saveErr) {
-            console.error('Erro ao salvar pipeline_live_snapshot:', saveErr.message);
+            `, [userId, JSON.stringify(result)]).catch(saveErr => {
+                console.error('Erro ao salvar pipeline_live_snapshot:', saveErr.message);
+            });
         }
     }
 

@@ -8,6 +8,7 @@ import math
 import re
 import threading
 import socket
+import struct
 import unicodedata
 
 # Configura stdout com line buffering para evitar prints travados em background
@@ -36,12 +37,39 @@ ensure_single_instance()
 # ==========================================
 # CONFIGURAÇÕES SAAS (LOCAL/NUVEM)
 # ==========================================
-# BASE_URL = "http://localhost:3000"
-# BASE_URL = "https://mach3-tracker-production.up.railway.app"  # Railway (expired)
-BASE_URL = "https://mach3tracker.up.railway.app"
+LOCAL_BASE_URL = "http://localhost:3000"
+CLOUD_BASE_URL = "https://mach3tracker.up.railway.app"
+
+def _detect_active_base_url():
+    for candidate in (LOCAL_BASE_URL, CLOUD_BASE_URL):
+        try:
+            r = requests.get(f"{candidate}/health", timeout=2)
+            if r.status_code == 200:
+                return candidate
+        except Exception:
+            pass
+    return LOCAL_BASE_URL
+
+BASE_URL = _detect_active_base_url()
 URL_JOBS = f"{BASE_URL}/api/jobs"
 URL_HEALTH = f"{BASE_URL}/health"
 URL_LOGIN = f"{BASE_URL}/api/auth/login"
+_last_base_url_check = 0
+
+def refresh_base_url():
+    global BASE_URL, URL_JOBS, URL_HEALTH, URL_LOGIN, _last_base_url_check
+    now = time.time()
+    if (now - _last_base_url_check) < 30:
+        return BASE_URL
+    _last_base_url_check = now
+    new_url = _detect_active_base_url()
+    if new_url != BASE_URL:
+        print(f"[*] Servidor ativo alternado: {BASE_URL} -> {new_url}")
+        BASE_URL = new_url
+        URL_JOBS = f"{BASE_URL}/api/jobs"
+        URL_HEALTH = f"{BASE_URL}/health"
+        URL_LOGIN = f"{BASE_URL}/api/auth/login"
+    return BASE_URL
 
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.json")
 QUEUE_FILE = os.path.join(os.path.dirname(__file__), "fila_sincronizacao.json")
@@ -394,15 +422,21 @@ def process_queue():
         _next_queue_retry = now + 15
         return
 
+    refresh_base_url()
     sucessos = 0
     for req in queue:
         try:
+            target_url = req["url"]
+            for prefix in (CLOUD_BASE_URL, LOCAL_BASE_URL):
+                if target_url.startswith(prefix):
+                    target_url = BASE_URL + target_url[len(prefix):]
+                    break
             if req["method"] == "POST":
-                resp = requests.post(req["url"], json=req["payload"], headers=headers, timeout=5)
+                resp = requests.post(target_url, json=req["payload"], headers=headers, timeout=5)
             elif req["method"] == "PATCH":
-                resp = requests.patch(req["url"], json=req["payload"], headers=headers, timeout=5)
+                resp = requests.patch(target_url, json=req["payload"], headers=headers, timeout=5)
             
-            if resp.status_code in (200, 201, 204, 404, 400):
+            if resp.status_code in (200, 201, 204) or (req["method"] == "PATCH" and resp.status_code == 404):
                 sucessos += 1
             elif resp.status_code == 429:
                 print("[!] Rate limit (429) do Render/Cloudflare. Pausando sincronização por 60s...")
@@ -592,6 +626,7 @@ def processa_inicio(caminho, nome_arquivo, iso_time, origem, estimated_minutes=N
         "bounding_area_m2": area_m2_val
     }
     
+    refresh_base_url()
     headers = get_headers()
     if "Laser" in origem:
         try:
@@ -628,6 +663,7 @@ def processa_fim(iso_time, origem):
         except Exception:
             pass
 
+    refresh_base_url()
     payload = { "end_time": iso_time, "router_name": origem }
     PATCH_URL = f"{BASE_URL}/api/jobs/latest"
     
@@ -849,6 +885,7 @@ def main():
 # MONITOR LASERCAD & RUIDA LASER (UDP 5005 / PORTA 50200)
 # ==========================================
 import socket
+import struct
 import ctypes
 import ctypes.wintypes
 
@@ -947,8 +984,15 @@ def get_historical_estimated_minutes(filename):
 class LaserMonitorThread(threading.Thread):
     # Tempo (em segundos) de segurança para considerar um corte esquecido em aberto (4 horas)
     IDLE_TIMEOUT = 14400
+    # Protocolo nativo Trocen AWC (LaserCAD): porta UDP 2027, XOR 0x7D, registrador 0x0200 bit 0
+    TROCEN_UDP_PORT = 2027
+    TROCEN_XOR_KEY = 0x7D
+    REG_WORK_STATUS = 0x0200
+    REG_WORK_STATUS_EX = 0x0201
+    WORKING_CONFIRM_POLLS = 3  # ~3s de WORKING contínuo (filtra o pulso de 1s do 1º bipe no envio do arquivo)
+    IDLE_CONFIRM_POLLS = 3     # ~3s de IDLE contínuo após o 2º bipe para confirmar o fim real do corte
 
-    def __init__(self, laser_ip="192.168.0.2", port=5005):
+    def __init__(self, laser_ip="192.168.0.2", port=2027):
         super().__init__(daemon=True)
         self.laser_ip = laser_ip
         self.port = port
@@ -957,19 +1001,109 @@ class LaserMonitorThread(threading.Thread):
         self.last_cfg_mtime = 0
         self.download_dialog_open = False
         self.running = True
-        # Timestamp da última atividade de rede com a controladora
-        self.last_network_activity = 0
-        self._sniffer_running = False
         self.last_estimated_minutes = None
         self.last_bbox = (None, None, None)
         self.job_start_time = 0
         self.current_estimated_sec = None
         self.pending_filename = None  # Nome capturado DO DIÁLOGO enquanto a janela de Download estava aberta
         self.pending_filepath = None  # Caminho completo do projeto capturado (CorelDRAW / LaserCAD)
-        # Controle do fluxo de dois bipes da Ruida:
-        self.pending_job = None      # dict com os dados do job após download
-        self.download_done_time = 0  # quando o download terminou (1º bipe)
-        self.net_pulse_count = 0     # conta pulsos de rede para diferenciar download vs START
+        # Controle exato do fluxo de 2 bipes da controladora Trocen AWC:
+        # 1º bipe = arquivo recebido na memória (Download concluído, máquina ainda IDLE)
+        # Início real = registrador 0x0200 bit 0 -> 1 (Working / Pausing)
+        # 2º bipe = fim físico do corte -> registrador 0x0200 bit 0 -> 0 (Idle)
+        self.pending_job = None       # dict com metadados do último arquivo enviado pelo LaserCAD
+        self.download_done_time = 0
+        self._udp_seq = 1
+        self.awc_online = False
+        self.awc_fail_streak = 0
+        self.working_confirm_count = 0
+        self.first_working_iso = None
+        self.first_working_ts = 0
+        self.idle_confirm_count = 0
+        self.first_idle_iso = None
+        self.started_by_awc = False
+
+    def read_laser_ip_from_cfg(self, cfg_path):
+        """Lê o IP configurado no LaserCAD (SoftCfg.ini -> Net0=-1062731774 => 192.168.0.2)."""
+        try:
+            if os.path.exists(cfg_path):
+                with open(cfg_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    for line in f:
+                        s = line.strip()
+                        if s.startswith('Net0='):
+                            raw_val = int(s.split('=', 1)[1].strip())
+                            ip_str = socket.inet_ntoa(struct.pack('>I', raw_val & 0xFFFFFFFF))
+                            if ip_str and ip_str != '0.0.0.0':
+                                return ip_str
+        except Exception:
+            pass
+        return self.laser_ip
+
+    def query_trocen_status(self, timeout=0.9):
+        """
+        Consulta read-only à controladora Trocen AWC via UDP porta 2027.
+        Lê registradores 0x0200 e 0x0201 (mesmo comando read-only usado pelo LaserCAD).
+        Retorna dict {'online': True, 'working': bool, 'reg_200': int, 'reg_201': int} ou None se offline.
+        """
+        # A controladora Trocen AWC reinicia a contagem de sequência a cada transação standalone em seq=1
+        # (idêntico a func_504f20 do LaserCAD.exe: xor edi, edi; inc edi => seq=1 -> resp_seq=2)
+        seq = 1
+
+        payload = bytes([
+            0xD7, 0x00, (self.REG_WORK_STATUS >> 7) & 0x7F, self.REG_WORK_STATUS & 0x7F,
+            0xD7, 0x00, (self.REG_WORK_STATUS_EX >> 7) & 0x7F, self.REG_WORK_STATUS_EX & 0x7F,
+        ])
+        frame = struct.pack('>I', seq) + payload
+        encoded = bytes(b ^ self.TROCEN_XOR_KEY for b in frame)
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        try:
+            sock.sendto(encoded, (self.laser_ip, self.port))
+            resp, _ = sock.recvfrom(1024)
+            if len(resp) < 4:
+                return None
+            decoded = bytes(b ^ self.TROCEN_XOR_KEY for b in resp)
+            resp_seq = struct.unpack('>I', decoded[:4])[0]
+            if resp_seq != ((seq + 1) & 0xFFFFFFFF):
+                return None
+
+            # Parser de registros 9 bytes: [0xD7, 0x01, r_hi, r_lo, v0, v1, v2, v3, v4]
+            regs = {}
+            body = decoded[4:]
+            i = 0
+            n = len(body)
+            while i < n:
+                if body[i] == 0xD7 and (i + 1) < n and body[i + 1] == 0x01 and (i + 9) <= n:
+                    r_hi, r_lo = body[i + 2], body[i + 3]
+                    v_bytes = body[i + 4:i + 9]
+                    if not (r_hi & 0x80) and not (r_lo & 0x80) and not any(vb & 0x80 for vb in v_bytes):
+                        reg_id = ((r_hi & 0x7F) << 7) | (r_lo & 0x7F)
+                        val = 0
+                        for vb in v_bytes:
+                            val = ((val << 7) | (vb & 0x7F)) & 0xFFFFFFFF
+                        regs[reg_id] = val
+                        i += 9
+                        continue
+                i += 1
+
+            if self.REG_WORK_STATUS in regs:
+                reg_200 = regs[self.REG_WORK_STATUS]
+                reg_201 = regs.get(self.REG_WORK_STATUS_EX, 0)
+                return {
+                    'online': True,
+                    'working': bool(reg_200 & 1),  # bit 0 == 1 => Working ou Pausing
+                    'reg_200': reg_200,
+                    'reg_201': reg_201,
+                }
+            return None
+        except Exception:
+            return None
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
     def get_lasercad_estimated_minutes(self):
         """Captura o tempo estimado de corte do LaserCAD (botão/janela Estimate Work Time) via Win32 API."""
@@ -1082,11 +1216,99 @@ class LaserMonitorThread(threading.Thread):
             pass
         return None, None, None
 
+    def _build_job_metadata(self, soft_cfg_path, prefer_pending=True):
+        """Monta metadados do arquivo (nome, caminho, tempo estimado, m²) para abrir o job."""
+        now_ts = time.time()
+        if prefer_pending and self.pending_job and (now_ts - self.pending_job.get('captured_at', 0)) < 7200:
+            meta = dict(self.pending_job)
+            if not meta.get('estimated_minutes'):
+                meta['estimated_minutes'] = (
+                    self.last_estimated_minutes
+                    or self.get_lasercad_estimated_minutes()
+                    or get_historical_estimated_minutes(meta['file_name'])
+                )
+            if not meta.get('max_x'):
+                bx, by, barea = self.last_bbox if self.last_bbox[0] else self.get_lasercad_bounding_box()
+                meta['max_x'], meta['max_y'], meta['area_m2'] = bx, by, barea
+            return meta
+
+        doc, fpath = self.read_doc_info(soft_cfg_path)
+        file_to_report = (
+            self.pending_filename
+            or doc
+            or self.last_filename
+            or f"Corte Laser {datetime.datetime.now().strftime('%H:%M')}"
+        )
+        path_to_report = self.pending_filepath or fpath or f"LaserCAD\\{file_to_report}"
+        est_to_report = self.last_estimated_minutes or self.get_lasercad_estimated_minutes()
+        if not est_to_report:
+            est_to_report = get_historical_estimated_minutes(file_to_report)
+        res_x, res_y, res_area = self.last_bbox if self.last_bbox[0] else self.get_lasercad_bounding_box()
+        return {
+            'file_name': file_to_report,
+            'file_path': path_to_report,
+            'estimated_minutes': est_to_report,
+            'max_x': res_x,
+            'max_y': res_y,
+            'area_m2': res_area,
+            'captured_at': now_ts,
+        }
+
+    def _open_laser_job(self, meta, started_by_awc=True, start_iso=None, start_ts=None):
+        now_ts = start_ts or time.time()
+        iso_to_use = start_iso or datetime.datetime.now().astimezone().isoformat()
+        file_to_report = meta['file_name']
+        path_to_report = meta['file_path']
+        est_to_report = meta.get('estimated_minutes')
+        res_x = meta.get('max_x')
+        res_y = meta.get('max_y')
+        res_area = meta.get('area_m2')
+
+        origem_tag = "CONTROLADORA AWC (INÍCIO REAL DO CORTE)" if started_by_awc else "FALLBACK LASERCAD (OFFLINE)"
+        print(f"[+] LASER {origem_tag} — ABRINDO JOB: {file_to_report} (Caminho: {path_to_report})")
+
+        processa_inicio(
+            caminho=path_to_report,
+            nome_arquivo=file_to_report,
+            iso_time=iso_to_use,
+            origem="Laser Ruida",
+            estimated_minutes=est_to_report,
+            max_x=res_x,
+            max_y=res_y,
+            area_m2=res_area
+        )
+        self.status = "working"
+        self.job_start_time = now_ts
+        self.current_estimated_sec = (est_to_report * 60.0) if est_to_report else None
+        self.started_by_awc = started_by_awc
+        self.working_confirm_count = 0
+        self.first_working_iso = None
+        self.first_working_ts = 0
+        self.idle_confirm_count = 0
+        self.first_idle_iso = None
+        self.last_filename = file_to_report
+        self.pending_job = None
+        self.pending_filename = None
+        self.pending_filepath = None
+        self.last_estimated_minutes = None
+        self.last_bbox = (None, None, None)
+
+    def _close_laser_job(self, reason, finish_iso=None):
+        dur_sec = (time.time() - self.job_start_time) if self.job_start_time > 0 else 0
+        print(f"[+] LASER CORTE FINALIZADO ({dur_sec:.1f}s / {dur_sec/60.0:.2f} min): {reason}")
+        processa_fim(finish_iso or datetime.datetime.now().astimezone().isoformat(), "Laser Ruida")
+        self.status = "idle"
+        self.job_start_time = 0
+        self.current_estimated_sec = None
+        self.idle_confirm_count = 0
+        self.first_idle_iso = None
+        self.started_by_awc = False
+
     def run(self):
-        print(f"[*] Monitor de Laser (LaserCAD/AWC) iniciado no IP {self.laser_ip}...")
-        
         soft_cfg_path = r"C:\LaserCAD\AWCCfg\SoftCfg.ini"
-        
+        self.laser_ip = self.read_laser_ip_from_cfg(soft_cfg_path)
+        print(f"[*] Monitor de Laser Trocen AWC iniciado em {self.laser_ip}:{self.port} (UDP nativo + LaserCAD)...")
+
         # Inicializar DocName
         if os.path.exists(soft_cfg_path):
             self.last_cfg_mtime = os.path.getmtime(soft_cfg_path)
@@ -1108,143 +1330,156 @@ class LaserMonitorThread(threading.Thread):
 
                 now_ts = time.time()
 
-                # 1. Detectar janela "Download Document" do LaserCAD via Win32 API
+                # 1. Capturar envio de arquivo no LaserCAD (1º BIPE = arquivo na memória da Laser)
                 download_visible = self.is_download_dialog_open()
+                download_just_finished = False
 
                 if download_visible:
                     if not self.download_dialog_open:
                         self.download_dialog_open = True
-                    doc, fpath = self.read_doc_info(soft_cfg_path)
-                    if doc:
-                        self.pending_filename = doc
-                        self.last_filename = doc
-                    if fpath:
-                        self.pending_filepath = fpath
+                        doc, fpath = self.read_doc_info(soft_cfg_path)
+                        if doc:
+                            self.pending_filename = doc
+                            self.last_filename = doc
+                        if fpath:
+                            self.pending_filepath = fpath
 
                 elif not download_visible and self.download_dialog_open:
                     self.download_dialog_open = False
-                    
-                    doc, fpath = self.read_doc_info(soft_cfg_path)
-                    file_to_report = self.pending_filename or doc or self.last_filename or f"Corte Laser {datetime.datetime.now().strftime('%H:%M')}"
-                    path_to_report = self.pending_filepath or fpath or f"LaserCAD\\{file_to_report}"
-                    print(f"[+] LASER DOWNLOAD ENVIADO — ABRINDO JOB: {file_to_report} (Caminho: {path_to_report})")
-
-                    est_to_report = self.last_estimated_minutes or self.get_lasercad_estimated_minutes()
-                    if not est_to_report:
-                        est_to_report = get_historical_estimated_minutes(file_to_report)
-
-                    res_x, res_y, res_area = self.last_bbox if self.last_bbox[0] else self.get_lasercad_bounding_box()
-
-                    if self.status == "working":
-                        print(f"[~] Encerrando job anterior para abrir novo download: {file_to_report}")
-                        processa_fim(datetime.datetime.now().astimezone().isoformat(), "Laser Ruida")
-
-                    processa_inicio(
-                        caminho=path_to_report,
-                        nome_arquivo=file_to_report,
-                        iso_time=datetime.datetime.now().astimezone().isoformat(),
-                        origem="Laser Ruida",
-                        estimated_minutes=est_to_report,
-                        max_x=res_x,
-                        max_y=res_y,
-                        area_m2=res_area
+                    download_just_finished = True
+                    self.download_done_time = now_ts
+                    self.pending_job = self._build_job_metadata(soft_cfg_path, prefer_pending=False)
+                    self.last_filename = self.pending_job['file_name']
+                    print(
+                        f"[*] LASER 1º BIPE (arquivo enviado para memória): "
+                        f"{self.pending_job['file_name']} — aguardando início físico do corte na controladora..."
                     )
-                    self.status = "working"
-                    self.job_start_time = now_ts
-                    self.current_estimated_sec = (est_to_report * 60.0) if est_to_report else None
-                    self.pending_filename = None
-                    self.pending_filepath = None
-                    self.last_filename = file_to_report
-                    self.last_estimated_minutes = None
-                    self.last_bbox = (None, None, None)
 
-                # 1.5. Trigger por alteração no arquivo SoftCfg.ini (novo projeto salvo/exportado)
-                elif (os.path.exists(soft_cfg_path) and os.path.getmtime(soft_cfg_path) > self.last_cfg_mtime):
-                    self.last_cfg_mtime = os.path.getmtime(soft_cfg_path)
-                    doc, fpath = self.read_doc_info(soft_cfg_path)
-                    file_to_report = doc or self.last_filename or f"Corte Laser {datetime.datetime.now().strftime('%H:%M')}"
-                    path_to_report = fpath or f"LaserCAD\\{file_to_report}"
-                    
-                    should_open = False
-                    if self.status != "working":
-                        should_open = True
-                    elif (now_ts - self.job_start_time) > 30 and (doc and doc != self.last_filename):
-                        print(f"[~] Encerrando job anterior para abrir novo envio: {file_to_report}")
-                        processa_fim(datetime.datetime.now().astimezone().isoformat(), "Laser Ruida")
-                        should_open = True
+                # 1.5. Atualização de SoftCfg.ini (usuário abrindo/editando arquivo no LaserCAD)
+                # NUNCA encerra um corte em andamento! Apenas prepara metadados do próximo arquivo.
+                if os.path.exists(soft_cfg_path):
+                    cur_mtime = os.path.getmtime(soft_cfg_path)
+                    if cur_mtime > self.last_cfg_mtime:
+                        self.last_cfg_mtime = cur_mtime
+                        new_ip = self.read_laser_ip_from_cfg(soft_cfg_path)
+                        if new_ip != self.laser_ip:
+                            print(f"[*] IP da Laser atualizado via SoftCfg.ini: {self.laser_ip} -> {new_ip}")
+                            self.laser_ip = new_ip
+                        doc, fpath = self.read_doc_info(soft_cfg_path)
+                        if doc:
+                            self.last_filename = doc
+                            if self.status != "working":
+                                self.pending_job = {
+                                    'file_name': doc,
+                                    'file_path': fpath or f"LaserCAD\\{doc}",
+                                    'estimated_minutes': self.last_estimated_minutes or self.get_lasercad_estimated_minutes(),
+                                    'max_x': self.last_bbox[0],
+                                    'max_y': self.last_bbox[1],
+                                    'area_m2': self.last_bbox[2],
+                                    'captured_at': now_ts,
+                                }
 
-                    if should_open:
-                        print(f"[+] LASER EVENTO DETECTADO — ABRINDO JOB: {file_to_report} (Caminho: {path_to_report})")
+                # 2. TELEMETRIA REAL DA CONTROLADORA TROCEN AWC (UDP 2027, registrador 0x0200 bit 0)
+                # Não envia pacotes UDP enquanto o diálogo de Download do LaserCAD está transferindo arquivo
+                if self.download_dialog_open or (now_ts - self.download_done_time) < 1.5:
+                    time.sleep(1)
+                    continue
 
-                        est_to_report = self.last_estimated_minutes or self.get_lasercad_estimated_minutes()
-                        if not est_to_report:
-                            est_to_report = get_historical_estimated_minutes(file_to_report)
+                awc = self.query_trocen_status(timeout=0.9)
 
-                        res_x, res_y, res_area = self.last_bbox if self.last_bbox[0] else self.get_lasercad_bounding_box()
-
-                        processa_inicio(
-                            caminho=path_to_report,
-                            nome_arquivo=file_to_report,
-                            iso_time=datetime.datetime.now().astimezone().isoformat(),
-                            origem="Laser Ruida",
-                            estimated_minutes=est_to_report,
-                            max_x=res_x,
-                            max_y=res_y,
-                            area_m2=res_area
-                        )
-                        self.status = "working"
-                        self.job_start_time = now_ts
-                        self.current_estimated_sec = (est_to_report * 60.0) if est_to_report else None
-                        self.pending_filename = None
-                        self.pending_filepath = None
-                        self.last_filename = file_to_report
-                        self.last_estimated_minutes = None
-                        self.last_bbox = (None, None, None)
-
-                # 3. Detectar FIM do corte automaticamente após término físico
-                if self.status == "working":
-                    now_ts = time.time()
-                    job_dur = (now_ts - self.job_start_time) if self.job_start_time > 0 else 0
-
-                    is_finished = False
-                    reason = ""
-
-                    # Regra 1: Se temos o tempo estimado do LaserCAD ou histórico da API,
-                    # encerra quando atinge o tempo de corte físico com margem de 5% (mínimo +15s)
-                    if self.current_estimated_sec and self.current_estimated_sec > 0:
-                        target_sec = max(self.current_estimated_sec * 1.05, self.current_estimated_sec + 15)
-                        if job_dur >= target_sec:
-                            is_finished = True
-                            reason = f"tempo estimado de corte concluído ({job_dur:.1f}s / {self.current_estimated_sec:.0f}s)"
-
-                    # Regra 2: Se NÃO temos o tempo estimado, timeout preventivo de segurança (30 minutos)
-                    elif job_dur >= 1800:
-                        is_finished = True
-                        reason = f"timeout preventivo de segurança ({int(job_dur)}s)"
-
-                    if is_finished:
-                        print(f"[+] LASER CORTE FINALIZADO AUTOMATICAMENTE: {reason}")
-                        processa_fim(datetime.datetime.now().astimezone().isoformat(), "Laser Ruida")
-                        self.status = "idle"
-                        self.job_start_time = 0
-                        self.current_estimated_sec = None
-                        self.last_filename = None
-
-                # 4. Ping check para conexao de rede com a maquina (a cada 15s)
-                now_ts_ping = time.time()
-                if not hasattr(self, '_last_ping_time') or (now_ts_ping - self._last_ping_time) > 15:
-                    self._last_ping_time = now_ts_ping
-                    is_alive = os.system(f"ping -n 1 -w 1000 {self.laser_ip} > nul") == 0
-
-                    if is_alive:
+                if awc is not None:
+                    was_offline = not self.awc_online
+                    self.awc_online = True
+                    self.awc_fail_streak = 0
+                    if was_offline:
+                        print(f"[+] Laser Trocen AWC ({self.laser_ip}:{self.port}) ONLINE! (reg 0x0200={awc['reg_200']:#x})")
                         if self.status == "offline":
-                            print(f"[+] Laser ({self.laser_ip}) ficou ONLINE!")
                             self.status = "idle"
+
+                    if awc['working']:
+                        # Controladora sinalizou bit 0 == 1 (Working/Pausing ou pulso curto de 1s do 1º bipe)
+                        self.idle_confirm_count = 0
+                        self.first_idle_iso = None
+                        if self.status != "working":
+                            self.working_confirm_count += 1
+                            if self.working_confirm_count == 1:
+                                self.first_working_iso = datetime.datetime.now().astimezone().isoformat()
+                                self.first_working_ts = now_ts
+                            if self.working_confirm_count >= self.WORKING_CONFIRM_POLLS:
+                                meta = self._build_job_metadata(soft_cfg_path, prefer_pending=True)
+                                self._open_laser_job(
+                                    meta,
+                                    started_by_awc=True,
+                                    start_iso=self.first_working_iso,
+                                    start_ts=self.first_working_ts,
+                                )
+                        else:
+                            # Se estava em fallback e agora a controladora respondeu working, assume controle real
+                            self.started_by_awc = True
                     else:
-                        if self.status != "offline" and self.status != "working":
-                            print(f"[!] Laser ({self.laser_ip}) desconectada / offline.")
+                        # Controladora confirmou: MÁQUINA PARADA / IDLE (antes do Start ou após o 2º BIPE)
+                        if self.working_confirm_count > 0 and self.status != "working":
+                            print(
+                                f"[*] Pulso curto de {self.working_confirm_count}s na Laser ignorado "
+                                f"(1º bipe / recebimento de arquivo ou enquadramento)."
+                            )
+                        self.working_confirm_count = 0
+                        self.first_working_iso = None
+                        self.first_working_ts = 0
+
+                        if self.status == "working":
+                            self.idle_confirm_count += 1
+                            if self.idle_confirm_count == 1:
+                                self.first_idle_iso = datetime.datetime.now().astimezone().isoformat()
+                                print(
+                                    f"[*] Laser sinalizou IDLE (2º bipe detectado). "
+                                    f"Confirmando {self.IDLE_CONFIRM_POLLS} leituras consecutivas..."
+                                )
+                            if self.idle_confirm_count >= self.IDLE_CONFIRM_POLLS:
+                                self._close_laser_job(
+                                    reason="2º bipe / fim físico confirmado pela controladora Trocen AWC (0x0200=IDLE)",
+                                    finish_iso=self.first_idle_iso
+                                )
+                        elif self.status == "offline":
+                            self.status = "idle"
+
+                else:
+                    # Sem resposta UDP nesta leitura
+                    self.awc_fail_streak += 1
+                    if self.awc_fail_streak == 15:
+                        self.awc_online = False
+                        if self.status != "working" and self.status != "offline":
+                            print(f"[!] Laser Trocen AWC ({self.laser_ip}:{self.port}) offline / sem resposta UDP.")
                             self.status = "offline"
-            except Exception as e:
+
+                    # Se estava cortando sob telemetria real e a máquina desligou/perdeu rede por > 30s
+                    if self.status == "working" and self.started_by_awc and self.awc_fail_streak >= 30:
+                        self._close_laser_job(reason="controladora ficou offline/desligada por mais de 30s durante o corte")
+                        self.status = "offline"
+
+                    # Fallback SOMENTE quando a controladora NÃO está acessível via UDP (ex: cabo USB ou rede isolada)
+                    if not self.awc_online and download_just_finished and self.pending_job:
+                        if self.status == "working":
+                            self._close_laser_job(reason="novo download iniciado no LaserCAD (modo fallback offline)")
+                        self._open_laser_job(self.pending_job, started_by_awc=False)
+
+                    # Encerramento de segurança SOMENTE no modo fallback offline (NUNCA quando AWC está online!)
+                    if self.status == "working" and not self.started_by_awc:
+                        job_dur = (now_ts - self.job_start_time) if self.job_start_time > 0 else 0
+                        if self.current_estimated_sec and self.current_estimated_sec > 0:
+                            target_sec = max(self.current_estimated_sec * 1.25, self.current_estimated_sec + 60)
+                            if job_dur >= target_sec:
+                                self._close_laser_job(
+                                    reason=f"fallback offline: tempo estimado + margem concluído ({job_dur:.0f}s / {self.current_estimated_sec:.0f}s)"
+                                )
+                        elif job_dur >= 1800:
+                            self._close_laser_job(reason=f"fallback offline: timeout de segurança ({int(job_dur)}s)")
+
+                # 3. Proteção absoluta contra job esquecido aberto > 4 horas (ex: pausa infinita)
+                if self.status == "working" and self.job_start_time > 0 and (now_ts - self.job_start_time) >= self.IDLE_TIMEOUT:
+                    self._close_laser_job(reason=f"limite máximo de segurança atingido ({self.IDLE_TIMEOUT}s)")
+
+            except Exception:
                 pass
 
             time.sleep(1)
@@ -1321,22 +1556,27 @@ class LaserMonitorThread(threading.Thread):
         clean_target = target_name.lower().replace('.cdr','').replace('.pw5','').replace('.dxf','').replace('.txt','').replace('.tap','').strip()
         if len(clean_target) < 3:
             return None
-            
+
+        now_ts = time.time()
+        if not hasattr(self, '_disk_search_cache'):
+            self._disk_search_cache = {}
+        cached = self._disk_search_cache.get(clean_target)
+        if cached and (now_ts - cached[1]) < 300:
+            return cached[0]
+
         home = os.path.expanduser("~")
         search_dirs = [
-            r"E:\arquivos 2024\ARQUIVOS 2026\router\2652c - parede A",
-            r"E:\arquivos 2024\ARQUIVOS 2026\router",
             r"E:\arquivos 2024\ARQUIVOS 2026",
-            r"E:\arquivos 2024",
             r"E:\arquivos 2026",
             r"D:\arquivos 2026",
             r"C:\Projetos",
             r"C:\Clientes",
             os.path.join(home, "Desktop"),
             os.path.join(home, "Downloads"),
-            os.path.join(home, "Documents")
+            os.path.join(home, "Documents"),
+            r"E:\arquivos 2024",
         ]
-        
+
         matches = []
         for d in search_dirs:
             if os.path.exists(d):
@@ -1349,13 +1589,17 @@ class LaserMonitorThread(threading.Thread):
                                     matches.append((fp, os.path.getmtime(fp)))
                                 except Exception:
                                     pass
+                    if matches:
+                        break
                 except Exception:
                     pass
-                    
+
+        res = None
         if matches:
             matches.sort(key=lambda x: x[1], reverse=True)
-            return matches[0][0]
-        return None
+            res = matches[0][0]
+        self._disk_search_cache[clean_target] = (res, now_ts)
+        return res
 
     def find_most_recent_cdr_file(self, max_age_seconds=14400):
         home = os.path.expanduser("~")
@@ -1533,7 +1777,7 @@ class LaserMonitorThread(threading.Thread):
         return None
 
 def start_laser_monitor():
-    t = LaserMonitorThread(laser_ip="192.168.0.2", port=5005)
+    t = LaserMonitorThread(laser_ip="192.168.0.2", port=2027)
     t.start()
 
 if __name__ == "__main__":

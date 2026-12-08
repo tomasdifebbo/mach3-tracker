@@ -91,7 +91,7 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
   const handleUpdateQuantity = async (job, newQuantity) => {
     try {
       const qtyNum = parseInt(newQuantity);
-      if (isNaN(qtyNum) || qtyNum < 1) return;
+      if (isNaN(qtyNum) || qtyNum < 0) return;
       const targetIds = job.ids || [job.id];
 
       const mat = materials.find(m => String(m.id) === String(job.material_id) || (job.material_name && m.name.toLowerCase() === job.material_name.toLowerCase()));
@@ -182,7 +182,8 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
     });
   };
 
-  // Classifica execuções do mesmo arquivo comparando cada corte com o tempo médio do corte anterior
+  // Classifica execuções do mesmo arquivo pela regra de > 80% do tempo previsto:
+  // dur > previsto * 0.80 => +1 unidade válida; caso contrário => Erro (0 unidades)
   const classifyRunsByAvgDuration = (runs) => {
     const getRunDur = (j) => {
       const d = parseFloat(j.duration_minutes);
@@ -193,25 +194,19 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
       return 0;
     };
 
+    const getRealEst = (j) => {
+      const e = parseFloat(j?.estimated_minutes) || 0;
+      if (e <= 0) return 0;
+      const isLaser = String(j?.router_name || '').toLowerCase().includes('laser');
+      if (isLaser && Math.abs(e - 5.5) < 0.01) return 0;
+      return e;
+    };
+
     const chronological = [...runs].sort((a, b) => new Date(a.start_time || 0) - new Date(b.start_time || 0));
     const finished = chronological.filter(r => r.end_time || parseFloat(r.duration_minutes) > 0);
-    const jobEst = chronological.map(j => parseFloat(j.estimated_minutes) || 0).find(v => v > 0 && v !== 5.5) || 0;
+    const groupEst = chronological.map(getRealEst).find(v => v > 0) || 0;
     const durs = finished.map(getRunDur).filter(d => d > 0);
     const maxDur = durs.length > 0 ? Math.max(...durs) : 0;
-
-    let initialRef = jobEst > 0 ? jobEst : maxDur;
-    if (durs.length > 0) {
-      const minSubstantive = jobEst > 0 ? Math.min(jobEst * 0.45, Math.max(maxDur * 0.55, 2.0)) : maxDur * 0.55;
-      const substantive = durs.filter(d => d >= minSubstantive && (jobEst <= 0 || d >= jobEst * 0.45 || maxDur >= 10));
-      if (substantive.length > 0) {
-        const validCandidates = jobEst > 0 ? substantive.filter(d => d >= jobEst * 0.45) : substantive;
-        if (validCandidates.length > 0) {
-          initialRef = validCandidates[0];
-        } else if (maxDur >= 10 && substantive.length >= 2) {
-          initialRef = substantive[0];
-        }
-      }
-    }
 
     const validDurs = [];
     const annotatedById = new Map();
@@ -220,30 +215,44 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
     for (const r of chronological) {
       const dur = getRunDur(r);
       if (!r.end_time && dur <= 0) {
-        annotatedById.set(r.id, { ...r, _dur: 0, isOpError: false, isValidCut: false, isActiveRun: true });
+        annotatedById.set(r.id, { ...r, _dur: 0, isOpError: false, isValidCut: false, isActiveRun: true, effectiveQuantity: 0 });
         continue;
       }
-      const currentRef = validDurs.length > 0
+      const runEst = getRealEst(r);
+      const currentAvg = validDurs.length > 0
         ? (validDurs.reduce((a, b) => a + b, 0) / validDurs.length)
-        : initialRef;
-      const isShortError = currentRef > 1.5 && dur < currentRef * 0.55;
+        : maxDur;
+      const expectedRef = runEst > 0 ? runEst : (groupEst > 0 ? groupEst : currentAvg);
+
+      // Regra universal: demorou mais de 80% do tempo previsto => +1 unidade; caso contrário => Erro (0 unidades)
+      const isValidCut = expectedRef > 0 ? (dur > expectedRef * 0.80) : (dur > 0);
+      const isShortError = !isValidCut;
+      const pctOfExpected = expectedRef > 0 ? Math.round((dur / expectedRef) * 100) : 100;
+
       if (isShortError) {
         annotatedById.set(r.id, {
           ...r,
           _dur: dur,
           isOpError: true,
           isValidCut: false,
-          expectedMinutes: Math.round(currentRef * 10) / 10
+          effectiveQuantity: 0,
+          quantity: 0,
+          pctOfExpected,
+          expectedMinutes: Math.round(expectedRef * 10) / 10
         });
       } else {
         validIndex += 1;
+        const unitQty = Math.max(1, parseInt(r.quantity, 10) || 1);
         annotatedById.set(r.id, {
           ...r,
           _dur: dur,
           isOpError: false,
           isValidCut: true,
+          effectiveQuantity: unitQty,
+          quantity: unitQty,
+          pctOfExpected,
           validCutNumber: validIndex,
-          expectedMinutes: Math.round(currentRef * 10) / 10
+          expectedMinutes: Math.round(expectedRef * 10) / 10
         });
         if (dur > 0) validDurs.push(dur);
       }
@@ -251,7 +260,7 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
 
     const avgValidMinutes = validDurs.length > 0
       ? Math.round((validDurs.reduce((a, b) => a + b, 0) / validDurs.length) * 10) / 10
-      : Math.round(initialRef * 10) / 10;
+      : Math.round((groupEst || maxDur) * 10) / 10;
 
     return { annotatedById, avgValidMinutes };
   };
@@ -272,7 +281,15 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
         const { annotatedById, avgValidMinutes } = classifyRunsByAvgDuration(runs);
         runs.forEach(r => {
           const ann = annotatedById.get(r.id) || r;
-          annotatedAll.push({ ...ann, avgValidMinutes });
+          annotatedAll.push({
+            ...ann,
+            count: ann.isValidCut ? 1 : 0,
+            validCount: ann.isValidCut ? 1 : 0,
+            errorCount: ann.isOpError ? 1 : 0,
+            hasOpError: Boolean(ann.isOpError),
+            quantity: ann.isValidCut ? (ann.effectiveQuantity || 1) : 0,
+            avgValidMinutes
+          });
         });
       });
       return annotatedAll.sort((a, b) => new Date(b.start_time) - new Date(a.start_time));
@@ -294,20 +311,19 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
       const validDuration = validRuns.reduce((sum, r) => sum + Math.max(0, r._dur || 0), 0);
       const allDuration = annotatedRuns.reduce((sum, r) => sum + Math.max(0, r._dur || 0), 0);
       const effectiveValidCount = validRuns.length;
-      const effectiveQty = validRuns.length > 0
-        ? validRuns.reduce((sum, r) => sum + (r.quantity || 1), 0)
-        : 1;
+      const effectiveQty = validRuns.reduce((sum, r) => sum + (r.effectiveQuantity || 1), 0);
 
       groups[key] = {
         ...newest,
         groupKey: key,
         duration_minutes: validRuns.length > 0 ? validDuration : allDuration,
         total_raw_duration_minutes: allDuration,
-        count: effectiveValidCount > 0 ? effectiveValidCount : 1,
+        count: effectiveValidCount,
         rawCount: annotatedRuns.length,
         validCount: effectiveValidCount,
         errorCount: errorRuns.length,
         hasOpError: errorRuns.length > 0,
+        isOpError: effectiveValidCount === 0 && errorRuns.length > 0 && activeRuns.length === 0,
         avgValidMinutes,
         quantity: effectiveQty,
         ids: annotatedRuns.map(r => r.id),
@@ -405,9 +421,11 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
   };
 
   const handleExportCSV = () => {
-    const headers = ['ID', 'Arquivo', 'Projeto', 'Router', 'Operador', 'Quantidade', 'Inicio', 'Fim', 'Duracao (min)', 'Material', 'm2 Utilizado', 'Custo (R$)', 'Data'];
+    const headers = ['ID', 'Arquivo', 'Projeto', 'Router', 'Operador', 'Quantidade', 'Status', 'Inicio', 'Fim', 'Duracao (min)', 'Material', 'm2 Utilizado', 'Custo (R$)', 'Data'];
     const rows = filteredJobs.map(j => {
       const mat = materials.find(m => m.id === j.material_id);
+      const qty = j.quantity ?? 0;
+      const statusLabel = j.isSomeActive || !j.end_time ? 'Em andamento' : (qty > 0 ? 'Concluido' : 'Erro (<80% previsto)');
       const ins = mat ? calculateInsumo({
         durationMinutes: j.duration_minutes || 0,
         pricePerM2: mat.price || 0,
@@ -423,13 +441,14 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
         extractProjectName(j.folder, '-', j.file_path),
         j.router_name || 'Central',
         j.operator_name || 'Desconhecido',
-        j.quantity || 1,
+        qty,
+        statusLabel,
         formatTime(j.start_time),
         j.end_time ? formatTime(j.end_time) : 'Ativo',
         (j.duration_minutes || 0).toFixed(2),
         j.material_name || '-',
-        ins ? ins.areaM2.toFixed(4) : '-',
-        (((j.duration_minutes || 0) / 60 * costPerHour) + (j.material_price || 0)).toFixed(2),
+        ins ? (ins.areaM2 * qty).toFixed(4) : '-',
+        (((j.duration_minutes || 0) / 60 * costPerHour) + (qty > 0 ? (j.material_price || 0) : 0)).toFixed(2),
         formatDate(j.start_time)
       ];
     });
@@ -771,10 +790,13 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
                     sheetWidthMm: mat.sheet_width_mm,
                     sheetHeightMm: mat.sheet_height_mm
                   });
-                  effectiveAreaM2 = ins.areaM2 * (job.quantity || 1);
-                  effectiveMaterialCost = ins.totalCost * (job.quantity || 1);
-                } else if (job.material_price && (job.quantity || 1) > 0) {
+                  const effQty = job.quantity ?? 0;
+                  effectiveAreaM2 = ins.areaM2 * effQty;
+                  effectiveMaterialCost = ins.totalCost * effQty;
+                } else if (job.material_price && (job.quantity ?? 0) > 0) {
                   effectiveMaterialCost = job.material_price;
+                } else if ((job.quantity ?? 0) === 0) {
+                  effectiveMaterialCost = 0;
                 }
 
                 const isGroupExpanded = expandedGroupIds.has(job.groupKey || job.id);
@@ -807,8 +829,8 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
                               className="text-[8px] bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 border border-amber-500/40 px-1 py-0.2 rounded font-black tracking-tight shrink-0 cursor-pointer flex items-center gap-0.5 transition-all"
                               title={
                                 job.errorCount > 0
-                                  ? `⚠️ Erro na Operação: ${job.errorCount} parada(s)/reload(s) com tempo abaixo da média (~${Math.round(job.avgValidMinutes || job.estimated_minutes || 0)} min) desconsiderado(s) da contagem de lote. Clique para expandir.`
-                                  : `⚠️ Erro na Operação (Stop/Reload): corte interrompido (${Math.round(job.duration_minutes || 0)} min vs média ~${Math.round(job.expectedMinutes || job.avgValidMinutes || job.estimated_minutes || 0)} min)`
+                                  ? `⚠️ Erro: ${job.errorCount} corte(s) abaixo ou igual a 80% do tempo previsto (~${Math.round(job.expectedMinutes || job.estimated_minutes || job.avgValidMinutes || 0)} min) não contabilizado(s) como unidade. Clique para expandir.`
+                                  : `⚠️ Erro: corte durou ${Math.round(job.duration_minutes || 0)} min (≤ 80% do previsto de ~${Math.round(job.expectedMinutes || job.avgValidMinutes || job.estimated_minutes || 0)} min) — 0 UN.`
                               }
                             >
                               <AlertTriangle size={9} className="text-amber-400 shrink-0" />
@@ -993,7 +1015,7 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
                       <div className="flex items-center justify-center gap-0.5 min-w-[75px]">
                         <input
                           type="number"
-                          min="1"
+                          min="0"
                           value={editingQtyValue}
                           onChange={(e) => setEditingQtyValue(e.target.value)}
                           className="w-10 bg-slate-900 border border-orange-500 rounded px-1 py-0.5 text-[11px] font-bold text-white text-center outline-none"
@@ -1020,24 +1042,30 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
                           onClick={() => {
                             if (canEditOperator || job.router_name?.toLowerCase().includes('vacuo') || job.router_name?.toLowerCase().includes('vácuo')) {
                               setEditingQtyJobId(job.id);
-                              setEditingQtyValue(String(job.quantity || 1));
+                              setEditingQtyValue(String(job.quantity ?? 0));
                             }
                           }}
                           className={clsx(
                             "text-[9px] font-black px-1.5 py-0.5 rounded border transition-all flex items-center gap-0.5 cursor-pointer",
-                            (job.router_name?.toLowerCase().includes('vacuo') || job.router_name?.toLowerCase().includes('vácuo'))
-                              ? "bg-purple-500/20 text-purple-300 border-purple-500/40 hover:bg-purple-500/30"
-                              : "bg-white/5 text-white border-white/10 hover:border-white/20"
+                            ((job.quantity ?? 0) === 0 && !job.isSomeActive && job.end_time)
+                              ? "bg-amber-500/20 text-amber-300 border-amber-500/40 hover:bg-amber-500/30"
+                              : (job.router_name?.toLowerCase().includes('vacuo') || job.router_name?.toLowerCase().includes('vácuo'))
+                                ? "bg-purple-500/20 text-purple-300 border-purple-500/40 hover:bg-purple-500/30"
+                                : "bg-white/5 text-white border-white/10 hover:border-white/20"
                           )}
-                          title="Clique para ajustar quantidade"
+                          title={((job.quantity ?? 0) === 0 && !job.isSomeActive && job.end_time)
+                            ? "Erro: corte abaixo ou igual a 80% do tempo previsto (0 unidades contabilizadas)"
+                            : "Clique para ajustar quantidade"}
                         >
                           {(job.router_name?.toLowerCase().includes('vacuo') || job.router_name?.toLowerCase().includes('vácuo')) && '📦 '}
-                          {job.quantity || 1} UN
+                          {((job.quantity ?? 0) === 0 && !job.isSomeActive && job.end_time)
+                            ? '0 UN · Erro'
+                            : `${job.quantity ?? 0} UN`}
                         </span>
                         <button
                           onClick={() => {
                             setEditingQtyJobId(job.id);
-                            setEditingQtyValue(String(job.quantity || 1));
+                            setEditingQtyValue(String(job.quantity ?? 0));
                           }}
                           className="p-0.5 text-[8px] text-text-muted hover:text-white rounded hover:bg-white/5 cursor-pointer"
                           title="Ajustar Quantidade"
@@ -1214,13 +1242,13 @@ export function History({ jobs = [], materials = [], onRefresh, user }) {
                                   {run.isOpError ? (
                                     <span
                                       className="text-[8px] font-black text-amber-300 bg-amber-500/20 border border-amber-500/30 px-1.5 py-0.5 rounded"
-                                      title={`Interrompido aos ${Math.round(run._dur || 0)} min (tempo médio esperado: ~${Math.round(run.expectedMinutes || job.avgValidMinutes || 0)} min). Desconsiderado da contagem.`}
+                                      title={`Erro: durou ${Math.round(run._dur || 0)} min (${run.pctOfExpected ?? 0}% ≤ 80% do previsto de ~${Math.round(run.expectedMinutes || job.avgValidMinutes || 0)} min). Não conta unidade (0 UN).`}
                                     >
-                                      Ignorado (média ~{Math.round(run.expectedMinutes || job.avgValidMinutes || 0)}m)
+                                      0 UN · Erro ({run.pctOfExpected ?? 0}% / ~{Math.round(run.expectedMinutes || job.avgValidMinutes || 0)}m)
                                     </span>
                                   ) : (
-                                    <span className="text-[9px] font-bold text-purple-300 bg-purple-500/20 px-1 py-0.5 rounded">
-                                      {run.quantity || 1} UN
+                                    <span className="text-[9px] font-bold text-emerald-300 bg-emerald-500/20 border border-emerald-500/30 px-1.5 py-0.5 rounded">
+                                      +{run.effectiveQuantity || 1} UN
                                     </span>
                                   )}
                                   <span className={clsx("text-[9px] font-mono font-bold px-1.5 py-0.5 rounded", run.isOpError ? "text-amber-300 bg-amber-500/20" : "text-white bg-white/10")}>

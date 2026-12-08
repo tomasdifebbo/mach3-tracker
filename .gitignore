@@ -43,3 +43,9 @@ assistente_pastas/data/*.lock
 assistente_pastas/data/*.pid
 assistente_pastas/data/state.json
 
+# Desktop Electron build artifacts
+desktop/dist/
+desktop/web/
+desktop/node_modules/
+
+

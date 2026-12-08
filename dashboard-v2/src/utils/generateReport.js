@@ -297,6 +297,14 @@ export function generateProductionReport({ jobs = [], user = {}, filterType = 'a
       const cost = (Math.max(0, dur) / 60) * costPerHour + (j.material_price || 0);
       const pName = extractProjectName(j.folder, 'Geral', j.file_path);
 
+      const est = parseFloat(j.estimated_minutes) || 0;
+      const isLaser = String(j.router_name || '').toLowerCase().includes('laser');
+      const realEst = (est > 0 && !(isLaser && Math.abs(est - 5.5) < 0.01)) ? est : 0;
+      const isErrorCut = Boolean(endDt) && (
+        (realEst > 0 && dur <= realEst * 0.80) || (j.quantity === 0)
+      );
+      const displayQty = isErrorCut ? '0 (Erro)' : `${j.quantity ?? 1}`;
+
       return [
         `${idx + 1}`,
         startDt.toLocaleDateString('pt-BR'),
@@ -306,7 +314,7 @@ export function generateProductionReport({ jobs = [], user = {}, filterType = 'a
         pName.toUpperCase(),
         j.router_name || 'Central',
         j.operator_name || 'Desconhecido',
-        `${j.quantity || 1}`,
+        displayQty,
         formatDuration(Math.max(0, dur)),
         `R$ ${cost.toFixed(2)}`
       ];

@@ -4,48 +4,68 @@ const fs = require('fs');
 const bcrypt = require('bcryptjs');
 const pool = require('./pool');
 
+const lastStaleCleanupByUser = new Map();
+const inFlightStaleCleanup = new Map();
+
 // Helper to close stale jobs (> 3 hours or corrupted router_name)
-async function closeStaleJobs(userId) {
-    try {
-        const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
-        const staleJobs = (await pool.query(
-            'SELECT id, start_time, estimated_minutes, router_name FROM jobs WHERE "userId" = $1 AND end_time IS NULL AND (start_time < $2 OR router_name LIKE \'%\\\\%\' OR router_name LIKE \'%.TXT%\' OR router_name LIKE \'%.txt%\')',
-            [userId, threeHoursAgo]
-        )).rows;
-
-        for (const job of staleJobs) {
-            const start = new Date(job.start_time);
-            const estMin = job.estimated_minutes ? parseFloat(job.estimated_minutes) : 15;
-            const end = new Date(start.getTime() + estMin * 60 * 1000).toISOString();
-            await pool.query('UPDATE jobs SET end_time = $1, duration_minutes = $2 WHERE id = $3', [end, estMin, job.id]);
-            console.log(`[CLEANUP] Locked stale job #${job.id}`);
-        }
-
-        // Also cleanup duplicate active jobs for the same router (keep only the newest)
-        const activeRouters = (await pool.query(
-            `SELECT router_name, COUNT(*) as cnt 
-             FROM jobs 
-             WHERE "userId" = $1 AND end_time IS NULL 
-             GROUP BY router_name HAVING COUNT(*) > 1`,
-            [userId]
-        )).rows;
-
-        for (const r of activeRouters) {
-            const dupeJobs = (await pool.query(
-                `SELECT id, start_time FROM jobs 
-                 WHERE "userId" = $1 AND end_time IS NULL AND router_name = $2 
-                 ORDER BY id DESC`,
-                [userId, r.router_name]
-            )).rows;
-            // Keep the first (newest), close the rest
-            for (let i = 1; i < dupeJobs.length; i++) {
-                await pool.query('UPDATE jobs SET end_time = start_time, duration_minutes = 0.01 WHERE id = $1', [dupeJobs[i].id]);
-                console.log(`[CLEANUP] Closed duplicate active job #${dupeJobs[i].id} for router ${r.router_name}`);
-            }
-        }
-    } catch (e) {
-        console.error("Cleanup stale jobs error:", e);
+async function closeStaleJobs(userId, { throttleMs = 0 } = {}) {
+    const key = String(userId ?? 'all');
+    if (throttleMs > 0) {
+        const lastRun = lastStaleCleanupByUser.get(key) || 0;
+        if (Date.now() - lastRun < throttleMs) return;
     }
+    if (inFlightStaleCleanup.has(key)) {
+        return inFlightStaleCleanup.get(key);
+    }
+
+    const runPromise = (async () => {
+        try {
+            const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+            const staleJobs = (await pool.query(
+                'SELECT id, start_time, estimated_minutes, router_name FROM jobs WHERE "userId" = $1 AND end_time IS NULL AND (start_time < $2 OR router_name LIKE \'%\\\\%\' OR router_name LIKE \'%.TXT%\' OR router_name LIKE \'%.txt%\')',
+                [userId, threeHoursAgo]
+            )).rows;
+
+            for (const job of staleJobs) {
+                const start = new Date(job.start_time);
+                const estMin = job.estimated_minutes ? parseFloat(job.estimated_minutes) : 15;
+                const end = new Date(start.getTime() + estMin * 60 * 1000).toISOString();
+                await pool.query('UPDATE jobs SET end_time = $1, duration_minutes = $2 WHERE id = $3', [end, estMin, job.id]);
+                console.log(`[CLEANUP] Locked stale job #${job.id}`);
+            }
+
+            // Also cleanup duplicate active jobs for the same router (keep only the newest)
+            const activeRouters = (await pool.query(
+                `SELECT router_name, COUNT(*) as cnt 
+                 FROM jobs 
+                 WHERE "userId" = $1 AND end_time IS NULL 
+                 GROUP BY router_name HAVING COUNT(*) > 1`,
+                [userId]
+            )).rows;
+
+            for (const r of activeRouters) {
+                const dupeJobs = (await pool.query(
+                    `SELECT id, start_time FROM jobs 
+                     WHERE "userId" = $1 AND end_time IS NULL AND router_name = $2 
+                     ORDER BY id DESC`,
+                    [userId, r.router_name]
+                )).rows;
+                // Keep the first (newest), close the rest
+                for (let i = 1; i < dupeJobs.length; i++) {
+                    await pool.query('UPDATE jobs SET end_time = start_time, duration_minutes = 0.01 WHERE id = $1', [dupeJobs[i].id]);
+                    console.log(`[CLEANUP] Closed duplicate active job #${dupeJobs[i].id} for router ${r.router_name}`);
+                }
+            }
+            lastStaleCleanupByUser.set(key, Date.now());
+        } catch (e) {
+            console.error("Cleanup stale jobs error:", e);
+        } finally {
+            inFlightStaleCleanup.delete(key);
+        }
+    })();
+
+    inFlightStaleCleanup.set(key, runPromise);
+    return runPromise;
 }
 
 // Maintenance: Keep only X days of history
@@ -208,6 +228,9 @@ async function initDb() {
             ALTER TABLE users ADD COLUMN IF NOT EXISTS weekly_report BOOLEAN DEFAULT false;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS last_idle_alert_at TIMESTAMP;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS last_daily_report_at TIMESTAMP;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS last_weekly_report_at TIMESTAMP;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS smtp_user TEXT;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS smtp_pass TEXT;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_renewal TEXT DEFAULT '2026-11-01';
             ALTER TABLE users ADD COLUMN IF NOT EXISTS company_legal_name TEXT;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS cnpj_cpf TEXT;
@@ -226,6 +249,7 @@ async function initDb() {
             );
 
             ALTER TABLE jobs ADD COLUMN IF NOT EXISTS operator_name TEXT;
+            ALTER TABLE jobs ADD COLUMN IF NOT EXISTS completed_by_m102 BOOLEAN DEFAULT FALSE;
 
             -- Kanban and Checklist tables
             CREATE TABLE IF NOT EXISTS kanban_tasks (

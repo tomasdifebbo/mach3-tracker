@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite'
 
 // https://vite.dev/config/
 export default defineConfig({
+  base: './',
   plugins: [
     react(),
     tailwindcss(),
@@ -19,7 +20,7 @@ export default defineConfig({
             { name: 'vendor-react', test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 30 },
             { name: 'vendor-three', test: /[\\/]node_modules[\\/]three[\\/]/, priority: 25 },
             { name: 'vendor-canvas', test: /[\\/]node_modules[\\/](html2canvas|dompurify|canvg)[\\/]/, priority: 22 },
-          { name: 'vendor-pdf', test: /[\\/]node_modules[\\/](jspdf|jspdf-autotable|fflate)[\\/]/, priority: 20 },
+            { name: 'vendor-pdf', test: /[\\/]node_modules[\\/](jspdf|jspdf-autotable|fflate)[\\/]/, priority: 20 },
             { name: 'vendor-charts', test: /[\\/]node_modules[\\/](chart\.js|react-chartjs-2)[\\/]/, priority: 15 },
             { name: 'vendor-motion', test: /[\\/]node_modules[\\/]framer-motion[\\/]/, priority: 10 },
             { name: 'vendor-icons', test: /[\\/]node_modules[\\/]lucide-react[\\/]/, priority: 5 },

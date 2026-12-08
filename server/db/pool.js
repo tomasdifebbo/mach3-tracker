@@ -6,9 +6,9 @@ types.setTypeParser(1114, (str) => (str ? new Date(str.replace(' ', 'T') + 'Z') 
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     ssl: { rejectUnauthorized: false },
-    max: 4,
-    idleTimeoutMillis: 10000,
-    connectionTimeoutMillis: 10000
+    max: 10,
+    idleTimeoutMillis: 15000,
+    connectionTimeoutMillis: 15000
 });
 
 pool.on('error', (err) => {

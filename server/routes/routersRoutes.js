@@ -8,7 +8,7 @@ const router = express.Router();
 // ===== ROUTERS STATUS =====
 router.get('/api/routers', authenticateToken, async (req, res) => {
     try {
-        await applyShiftAllocationRule(req.user.id);
+        await applyShiftAllocationRule(req.user.id, { throttleMs: 60000 });
         let routers = (await pool.query('SELECT * FROM routers WHERE "userId" = $1 ORDER BY id ASC', [req.user.id])).rows;
         
         // Auto-provision generic first router only for fresh tenant workspaces
@@ -20,7 +20,7 @@ router.get('/api/routers', authenticateToken, async (req, res) => {
             if (starterRouter) routers.push(starterRouter);
         }
 
-        for (const r of routers) {
+        await Promise.all(routers.map(async (r) => {
             const isLaser = r.name.toLowerCase().includes('laser');
             const isCentral = r.name.toLowerCase().includes('central') || r.name.toLowerCase().includes('1');
             const isRouter2 = r.name.toLowerCase().includes('2') || r.name.toLowerCase().includes('act10');
@@ -80,7 +80,7 @@ router.get('/api/routers', authenticateToken, async (req, res) => {
                 r.start_time = null;
                 r.estimated_minutes = null;
             }
-        }
+        }));
         res.json(routers);
     } catch (err) {
         res.status(500).json({ error: err.message });

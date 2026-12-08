@@ -22,6 +22,7 @@ const Encarregado = lazyNamed(() => import('./pages/Encarregado'), 'Encarregado'
 const Operador = lazyNamed(() => import('./pages/Operador'), 'Operador');
 const PaymentModal = lazyNamed(() => import('./components/PaymentModal'), 'PaymentModal');
 const DemoTourModal = lazyNamed(() => import('./components/DemoTourModal'), 'DemoTourModal');
+const DesktopSetupWizard = lazyNamed(() => import('./components/DesktopSetupWizard'), 'DesktopSetupWizard');
 
 function PageFallback() {
   return (
@@ -44,8 +45,35 @@ function App() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isTrialExpired, setIsTrialExpired] = useState(false);
   const [isDemoTourOpen, setIsDemoTourOpen] = useState(false);
+  const [isDesktopWizardOpen, setIsDesktopWizardOpen] = useState(false);
   const [headsUpAlert, setHeadsUpAlert] = useState(null);
   const activeJobsRef = useRef(new Set());
+  const routersSigRef = useRef('');
+
+  const applyJobsData = useCallback((jobsData) => {
+    if (!Array.isArray(jobsData)) return;
+    // Detecta cortes que acabaram de finalizar para disparar o banner heads-up WhatsApp
+    const currentActive = new Set(jobsData.filter(j => !j.end_time).map(j => j.id));
+    if (activeJobsRef.current.size > 0) {
+      for (const prevId of activeJobsRef.current) {
+        if (!currentActive.has(prevId)) {
+          const finishedJob = jobsData.find(j => j.id === prevId);
+          if (finishedJob && finishedJob.end_time) {
+            const durMin = Math.round(Number(finishedJob.duration_minutes) || 0);
+            const durStr = durMin >= 60 ? `${Math.floor(durMin / 60)}h ${durMin % 60}m` : `${Math.max(1, durMin)} min`;
+            setHeadsUpAlert({
+              title: `🔔 Corte Concluído - ${finishedJob.router_name || 'CNC Router'}`,
+              body: `Arquivo: ${finishedJob.file_name} · Duração: ${durStr}`,
+              jobId: finishedJob.id
+            });
+            pushService.playChime();
+          }
+        }
+      }
+    }
+    activeJobsRef.current = currentActive;
+    setJobs(jobsData);
+  }, []);
 
   // Auth Check & User Data
   const loadUser = useCallback(async () => {
@@ -76,6 +104,15 @@ function App() {
       }
 
       setIsLoggedIn(true);
+
+      // Sincroniza sessão SaaS com o App Windows (Electron) e abre Wizard no 1º acesso
+      if (typeof window !== 'undefined' && window.mach3Desktop?.isDesktop) {
+        const token = localStorage.getItem('mach3_token') || '';
+        window.mach3Desktop.setAuthSession({ token, user: userData }).catch(() => {});
+        window.mach3Desktop.getConfig().then((cfg) => {
+          if (cfg && !cfg.setupCompleted) setIsDesktopWizardOpen(true);
+        }).catch(() => {});
+      }
     } catch (err) {
       console.error("Auth failed:", err);
       setIsLoggedIn(false);
@@ -84,48 +121,45 @@ function App() {
     }
   }, []);
 
-  // Data Polling
-  const fetchData = useCallback(async () => {
+  // Data Polling (non-blocking so live machine status updates without waiting for full jobs history)
+  const fetchJobsOnly = useCallback(async () => {
     if (!isLoggedIn) return;
     try {
-      const [jobsData, materialsData, routersData, maintenanceData] = await Promise.all([
-        api.getJobs(),
-        api.getMaterials(),
-        api.getRouters(),
-        api.getMaintenance()
-      ]);
-      if (Array.isArray(jobsData)) {
-        // Detecta cortes que acabaram de finalizar para disparar o banner heads-up WhatsApp
-        const currentActive = new Set(jobsData.filter(j => !j.end_time).map(j => j.id));
-        if (activeJobsRef.current.size > 0) {
-          for (const prevId of activeJobsRef.current) {
-            if (!currentActive.has(prevId)) {
-              const finishedJob = jobsData.find(j => j.id === prevId);
-              if (finishedJob && finishedJob.end_time) {
-                const durMin = Math.round(Number(finishedJob.duration_minutes) || 0);
-                const durStr = durMin >= 60 ? `${Math.floor(durMin / 60)}h ${durMin % 60}m` : `${Math.max(1, durMin)} min`;
-                setHeadsUpAlert({
-                  title: `🔔 Corte Concluído - ${finishedJob.router_name || 'CNC Router'}`,
-                  body: `Arquivo: ${finishedJob.file_name} · Duração: ${durStr}`,
-                  jobId: finishedJob.id
-                });
-                pushService.playChime();
-              }
-            }
-          }
-        }
-        activeJobsRef.current = currentActive;
-        setJobs(jobsData);
-      }
-      if (Array.isArray(materialsData)) setMaterials(materialsData);
-      if (Array.isArray(routersData)) setRouters(routersData);
-      if (Array.isArray(maintenanceData)) setMaintenance(maintenanceData);
-      setLoading(false);
+      const jobsData = await api.getJobs();
+      applyJobsData(jobsData);
     } catch (err) {
-      console.error("Fetch failed:", err);
+      console.error("Jobs fetch failed:", err);
+    } finally {
       setLoading(false);
     }
-  }, [isLoggedIn]);
+  }, [isLoggedIn, applyJobsData]);
+
+  const fetchRoutersFast = useCallback(async () => {
+    if (!isLoggedIn) return;
+    try {
+      const routersData = await api.getRouters();
+      if (Array.isArray(routersData)) {
+        setRouters(routersData);
+        const sig = routersData.map(r => `${r.id}:${r.status}:${r.current_job_id || ''}:${r.operator_name || ''}`).join('|');
+        if (routersSigRef.current && routersSigRef.current !== sig) {
+          fetchJobsOnly();
+        }
+        routersSigRef.current = sig;
+      }
+    } catch (err) {
+      console.error("Routers fetch failed:", err);
+    }
+  }, [isLoggedIn, fetchJobsOnly]);
+
+  const fetchData = useCallback(async () => {
+    if (!isLoggedIn) return;
+    await Promise.all([
+      fetchRoutersFast(),
+      fetchJobsOnly(),
+      api.getMaterials().then(d => { if (Array.isArray(d)) setMaterials(d); }).catch(err => console.error("Materials fetch failed:", err)),
+      api.getMaintenance().then(d => { if (Array.isArray(d)) setMaintenance(d); }).catch(err => console.error("Maintenance fetch failed:", err))
+    ]);
+  }, [isLoggedIn, fetchRoutersFast, fetchJobsOnly]);
 
   useEffect(() => {
     if (!isLoggedIn) return;
@@ -171,9 +205,11 @@ function App() {
       window.addEventListener('mach3:test-alert', onTestAlert);
     }
 
-    // Polling de 25 segundos
+    // Polling rapido de status das maquinas (5s) + atualizacao geral (25s)
+    const fastRouterInterval = setInterval(fetchRoutersFast, 5000);
     const interval = setInterval(fetchData, 25000);
     return () => {
+      clearInterval(fastRouterInterval);
       clearInterval(interval);
       if (typeof window !== 'undefined') {
         if ('serviceWorker' in navigator) {
@@ -182,7 +218,7 @@ function App() {
         window.removeEventListener('mach3:test-alert', onTestAlert);
       }
     };
-  }, [isLoggedIn, fetchData, loadUser]);
+  }, [isLoggedIn, fetchData, fetchRoutersFast, loadUser]);
 
   // Sync System Theme
   useEffect(() => {
@@ -299,7 +335,7 @@ function App() {
       case 'charts': return <Charts jobs={jobs} />;
       case 'materials': return <Materials materials={materials} onRefresh={fetchData} />;
       case 'maintenance': return <Maintenance maintenance={maintenance} routers={routers} onRefresh={fetchData} user={user} />;
-      case 'settings': return <Settings user={user} onRefresh={loadUser} isTrialExpired={isTrialExpired} />;
+      case 'settings': return <Settings user={user} onRefresh={loadUser} isTrialExpired={isTrialExpired} onOpenDesktopWizard={() => setIsDesktopWizardOpen(true)} />;
       case 'encarregado': return <Encarregado jobs={jobs} routers={routers} user={user} />;
       default: return <Dashboard jobs={jobs} user={user} routers={routers} onRefresh={fetchData} />;
     }
@@ -321,6 +357,7 @@ function App() {
       <Suspense fallback={null}>
         {isTrialExpired && <PaymentModal user={user} />}
         {isDemoTourOpen && <DemoTourModal isOpen={isDemoTourOpen} onClose={() => setIsDemoTourOpen(false)} setActiveSection={setActiveSection} />}
+        {isDesktopWizardOpen && <DesktopSetupWizard isOpen={isDesktopWizardOpen} onClose={() => setIsDesktopWizardOpen(false)} onCompleted={loadUser} />}
       </Suspense>
       
       <Sidebar 

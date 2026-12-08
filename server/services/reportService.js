@@ -1,12 +1,41 @@
+const nodemailer = require('nodemailer');
 const pool = require('../db/pool');
-const { transporter } = require('../config/constants');
+const { DOMAIN, transporter } = require('../config/constants');
+
+function resolveMailer(user = {}) {
+    const customUser = (user.smtp_user || '').trim();
+    const customPass = (user.smtp_pass || '').replace(/\s+/g, '').trim();
+    if (customUser && customPass) {
+        return {
+            senderEmail: customUser,
+            mailer: nodemailer.createTransport({
+                service: 'gmail',
+                auth: { user: customUser, pass: customPass }
+            })
+        };
+    }
+
+    const envUser = (process.env.EMAIL_USER || '').trim();
+    const envPass = (process.env.EMAIL_PASS || '').replace(/\s+/g, '').trim();
+    if (envUser && envPass) {
+        return {
+            senderEmail: envUser,
+            mailer: transporter || nodemailer.createTransport({
+                service: 'gmail',
+                auth: { user: envUser, pass: envPass }
+            })
+        };
+    }
+
+    return null;
+}
 
 // ==========================================
 // AUTOMATION & REPORT CYCLE ENGINE
 // ==========================================
 async function executeReportCycle(userId, options = {}) {
     const userRes = await pool.query(
-        'SELECT id, email, "costPerHour", "plannedHours", report_email, daily_report, idle_alert, weekly_report, theme, company_logo, company_legal_name FROM users WHERE id = $1',
+        'SELECT id, email, "costPerHour", "plannedHours", report_email, daily_report, idle_alert, weekly_report, theme, company_logo, company_legal_name, smtp_user, smtp_pass FROM users WHERE id = $1',
         [userId]
     );
     const user = userRes.rows[0];
@@ -686,7 +715,7 @@ async function executeReportCycle(userId, options = {}) {
 
         <!-- Footer -->
         <div style="text-align: center; padding: 20px 0 10px 0; color: #64748b; font-size: 12px;">
-          <a href="https://mach3tracker.up.railway.app" class="btn">Acessar Painel em Tempo Real</a>
+          <a href="${DOMAIN}" class="btn">Acessar Painel em Tempo Real</a>
           <p style="margin-top: 20px; line-height: 1.6;">
             Este e-mail executivo foi gerado automaticamente pelo <strong>MACH3 Tracker</strong> para <strong>${recipient}</strong>.<br/>
             Para alterar configurações de notificação, acesse o menu de Configurações no dashboard.
@@ -725,23 +754,28 @@ async function executeReportCycle(userId, options = {}) {
         };
     }
 
+    const triggerType = options.triggerType || (isWeekly ? 'weekly' : 'manual');
+    const mailConfig = resolveMailer(user);
+
     let emailSent = false;
     let sendError = null;
 
     try {
-        if (transporter && process.env.EMAIL_PASS) {
-            await transporter.sendMail({
-                from: `"${companyName} - MACH3 Tracker" <${process.env.EMAIL_USER || 'contato@mach3tracker.com'}>`,
+        if (!recipient) {
+            sendError = 'Nenhum e-mail de destino configurado para receber o relatório.';
+        } else if (mailConfig && mailConfig.mailer) {
+            await mailConfig.mailer.sendMail({
+                from: `"${companyName} - MACH3 Tracker" <${mailConfig.senderEmail}>`,
                 to: recipient,
                 subject,
                 html: emailHtml,
                 attachments: mailAttachments
             });
             emailSent = true;
-            console.log(`[AUTOMATION] Successfully sent ${reportType} to ${recipient}`);
+            console.log(`[AUTOMATION] Successfully sent ${reportType} (${triggerType}) to ${recipient}`);
         } else {
-            console.log(`[AUTOMATION] Mock email dispatch (${reportType}) to ${recipient} (EMAIL_PASS not configured)`);
-            emailSent = true;
+            sendError = 'SMTP não configurado. Informe o Gmail remetente e a Senha de App em Configurações (ou EMAIL_USER / EMAIL_PASS no .env).';
+            console.warn(`[AUTOMATION] Email NOT sent (${reportType}/${triggerType}) to ${recipient}: ${sendError}`);
         }
     } catch (err) {
         console.error('[AUTOMATION EMAIL ERROR]', err);
@@ -755,11 +789,12 @@ async function executeReportCycle(userId, options = {}) {
         [
             userId,
             reportType,
-            recipient,
+            recipient || 'não configurado',
             emailSent ? 'sent' : 'failed',
             subject,
             summary,
             JSON.stringify({ 
+                triggerType,
                 totalJobs, 
                 totalMachineHours, 
                 totalExternalHours, 
@@ -776,11 +811,13 @@ async function executeReportCycle(userId, options = {}) {
         ]
     );
 
-    // Update user timestamp
-    if (isWeekly) {
-        // can track last weekly report
-    } else {
+    // Update user timestamp strictly according to triggerType so idle alerts / manual tests never block 18:00 daily report
+    if (triggerType === 'daily' && emailSent) {
         await pool.query('UPDATE users SET last_daily_report_at = NOW(), last_idle_alert_at = NOW() WHERE id = $1', [userId]);
+    } else if (triggerType === 'weekly' && emailSent) {
+        await pool.query('UPDATE users SET last_weekly_report_at = NOW() WHERE id = $1', [userId]);
+    } else if (triggerType === 'idle') {
+        await pool.query('UPDATE users SET last_idle_alert_at = NOW() WHERE id = $1', [userId]);
     }
 
     return {
@@ -802,9 +839,9 @@ async function executeReportCycle(userId, options = {}) {
         idleMachines,
         activeMachines,
         emailSent,
+        smtpConfigured: Boolean(mailConfig),
         sendError
     };
 }
 
-
-module.exports = { executeReportCycle };
+module.exports = { executeReportCycle, resolveMailer };

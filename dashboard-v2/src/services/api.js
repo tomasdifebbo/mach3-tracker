@@ -1,8 +1,9 @@
 // API Base Configuration
-// In production, frontend is served by the same Express server (same-origin)
-export const API_URL = window.location.origin.includes('localhost') 
-  ? 'http://localhost:3000' 
-  : '';
+// In Electron Desktop mode, always point to the configured SaaS cloud server URL.
+// In web production, frontend is served by the same Express server (same-origin).
+export const API_URL = (typeof window !== 'undefined' && window.mach3Desktop?.isDesktop)
+  ? (window.mach3Desktop.apiBaseUrl || 'https://mach3tracker.up.railway.app').replace(/\/$/, '')
+  : (window.location.origin.includes('localhost') ? 'http://localhost:3000' : '');
 
 export const getAuthHeaders = () => {
   const token = localStorage.getItem('mach3_token');

@@ -10,6 +10,19 @@ export function Login({ onLoginSuccess }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [logoSrc, setLogoSrc] = useState(() => localStorage.getItem('mach3_company_logo') || '');
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.mach3Desktop?.isDesktop);
+  const [showServerBox, setShowServerBox] = useState(false);
+  const [serverUrlInput, setServerUrlInput] = useState(() =>
+    (typeof window !== 'undefined' && window.mach3Desktop?.apiBaseUrl) || 'http://localhost:3000'
+  );
+
+  const handleApplyServerUrl = async () => {
+    if (!window.mach3Desktop?.saveConfig) return;
+    const cleanUrl = serverUrlInput.trim().replace(/\/$/, '') || 'http://localhost:3000';
+    await window.mach3Desktop.saveConfig({ apiBaseUrl: cleanUrl });
+    window.location.reload();
+  };
 
   React.useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -68,14 +81,16 @@ export function Login({ onLoginSuccess }) {
       <div className="relative z-10 w-full max-w-[440px] px-6">
         <div className="glass p-10 rounded-[48px] border-white/5 border shadow-[0_32px_64px_-16px_rgba(0,0,0,0.5)]">
            <div className="text-center mb-10 space-y-4">
-              <div className="inline-flex items-center justify-center w-16 h-16 bg-white/5 border border-white/10 rounded-[20px] shadow-xl shadow-accent-cyan/10 p-2.5 overflow-hidden">
-                <img 
-                  src={localStorage.getItem('mach3_company_logo') || '/favicon.svg'} 
-                  alt="Logo" 
-                  onError={(e) => { e.currentTarget.src = '/favicon.svg'; }}
-                  className="w-full h-full object-contain" 
-                />
-              </div>
+              {logoSrc && (
+                <div className="inline-flex items-center justify-center w-16 h-16 bg-white/5 border border-white/10 rounded-[20px] shadow-xl shadow-accent-cyan/10 p-2.5 overflow-hidden">
+                  <img 
+                    src={logoSrc} 
+                    alt="Logo" 
+                    onError={() => setLogoSrc('')}
+                    className="w-full h-full object-contain" 
+                  />
+                </div>
+              )}
               <div>
                 <h1 className="text-3xl font-black text-white uppercase italic tracking-tighter">MACH3 TRACKER</h1>
                 <p className="text-sm text-text-muted font-medium">Gestão Premium de Produção CNC</p>
@@ -181,7 +196,37 @@ export function Login({ onLoginSuccess }) {
 
             </form>
 
-           <div className="mt-8 text-center text-[11px] text-text-muted font-medium opacity-50">
+           {isDesktop && (
+             <div className="mt-6 pt-4 border-t border-white/10">
+               <button
+                 type="button"
+                 onClick={() => setShowServerBox((v) => !v)}
+                 className="w-full text-[11px] font-bold text-text-muted hover:text-accent-cyan transition-colors cursor-pointer"
+               >
+                 Servidor: <span className="font-mono text-slate-300">{window.mach3Desktop.apiBaseUrl}</span> (alterar)
+               </button>
+               {showServerBox && (
+                 <div className="mt-3 flex gap-2">
+                   <input
+                     type="url"
+                     value={serverUrlInput}
+                     onChange={(e) => setServerUrlInput(e.target.value)}
+                     placeholder="http://localhost:3000"
+                     className="flex-1 bg-white/5 border border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-white outline-none focus:border-accent-cyan"
+                   />
+                   <button
+                     type="button"
+                     onClick={handleApplyServerUrl}
+                     className="px-3.5 py-2 bg-accent-cyan text-black rounded-xl text-xs font-black uppercase cursor-pointer"
+                   >
+                     Aplicar
+                   </button>
+                 </div>
+               )}
+             </div>
+           )}
+
+           <div className="mt-6 text-center text-[11px] text-text-muted font-medium opacity-50">
              © 2026 Mach3 Tracker Pro. Todos os direitos reservados.
            </div>
         </div>

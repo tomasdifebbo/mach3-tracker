@@ -6,6 +6,7 @@
   "auto_copy_new": true,
   "notify_popup": true,
   "notify_kanban": true,
+  "notify_cut_done": true,
   "sound_alert": true,
   "patch_gcode_macros": true,
   "target_spindle_speed": "18000",

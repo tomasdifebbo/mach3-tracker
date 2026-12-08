@@ -63,7 +63,14 @@ async function getDayOperator(userId = 1) {
     });
 }
 
-async function applyShiftAllocationRule(targetUserId = null) {
+const lastShiftRuleRun = new Map();
+
+async function applyShiftAllocationRule(targetUserId = null, { throttleMs = 0 } = {}) {
+    const key = String(targetUserId ?? 'all');
+    if (throttleMs > 0) {
+        const lastRun = lastShiftRuleRun.get(key) || 0;
+        if (Date.now() - lastRun < throttleMs) return;
+    }
     try {
         const now = new Date();
         const night = isNightShift(now);
@@ -144,6 +151,7 @@ async function applyShiftAllocationRule(targetUserId = null) {
                 }
             }
         }
+        lastShiftRuleRun.set(key, Date.now());
     } catch (err) {
         console.error('Erro em applyShiftAllocationRule:', err);
     }

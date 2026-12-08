@@ -25,7 +25,9 @@ import {
   Palette,
   Type,
   Check,
-  Sliders
+  Sliders,
+  Mail,
+  KeyRound
 } from 'lucide-react';
 import { api, API_URL } from '../services/api';
 import { pushService } from '../services/pushService';
@@ -33,8 +35,9 @@ import { applyTheme, THEME_PRESETS, FONT_COLOR_PRESETS } from '../utils/themeUti
 
 import { SubscriptionPlans } from '../components/SubscriptionPlans';
 import { ManagePaymentModal } from '../components/ManagePaymentModal';
+import { DesktopAutomationPanel } from '../components/DesktopAutomationPanel';
 
-export function Settings({ user, onRefresh, isTrialExpired }) {
+export function Settings({ user, onRefresh, isTrialExpired, onOpenDesktopWizard }) {
   const [costPerHour, setCostPerHour] = useState(user?.settings?.costPerHour || 50.0);
   const [plannedHours, setPlannedHours] = useState(user?.settings?.plannedHours || 8);
   const [webhookUrl, setWebhookUrl] = useState(user?.settings?.webhookUrl || '');
@@ -62,6 +65,8 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
   const [idleAlert, setIdleAlert] = useState(user?.idle_alert !== undefined ? user.idle_alert : (localStorage.getItem('mach3_idle_alert') !== 'false'));
   const [weeklyReport, setWeeklyReport] = useState(user?.weekly_report !== undefined ? user.weekly_report : (localStorage.getItem('mach3_weekly_report') === 'true'));
   const [reportEmail, setReportEmail] = useState(user?.report_email || localStorage.getItem('mach3_report_email') || user?.email || '');
+  const [smtpUser, setSmtpUser] = useState(user?.smtp_user || '');
+  const [smtpPass, setSmtpPass] = useState('');
   const [companyLegalName, setCompanyLegalName] = useState(user?.company_legal_name || '');
   const [defaultDayOp, setDefaultDayOp] = useState(user?.default_day_operator || '');
   const [defaultNightOp, setDefaultNightOp] = useState(user?.default_night_operator || '');
@@ -108,7 +113,7 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
       const token = localStorage.getItem('mach3_token');
       if (token) {
         try {
-          const res = await fetch('/api/push/status', {
+          const res = await fetch(`${API_URL}/api/push/status`, {
             headers: { Authorization: `Bearer ${token}` }
           });
           if (res.ok) {
@@ -195,6 +200,7 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
       if (user.company_logo) setCompanyLogo(user.company_logo);
       if (user.theme) setTheme(user.theme);
       if (user.report_email) setReportEmail(user.report_email);
+      if (user.smtp_user) setSmtpUser(user.smtp_user);
       if (user.daily_report !== undefined) setDailyReport(user.daily_report);
       if (user.idle_alert !== undefined) setIdleAlert(user.idle_alert);
       if (user.weekly_report !== undefined) setWeeklyReport(user.weekly_report);
@@ -432,8 +438,11 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
         idle_alert: idleAlert,
         weekly_report: weeklyReport,
         report_email: reportEmail,
-        company_logo: companyLogo
+        company_logo: companyLogo,
+        smtp_user: smtpUser,
+        ...(smtpPass.trim() ? { smtp_pass: smtpPass.trim() } : {})
       });
+      setSmtpPass('');
       if (onRefresh) onRefresh();
       setReportFeedback({ type: 'success', message: 'Configurações de automação salvas com sucesso no banco de dados!' });
     } catch (err) {
@@ -455,8 +464,11 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
         idle_alert: idleAlert,
         weekly_report: weeklyReport,
         report_email: reportEmail,
-        company_logo: companyLogo
+        company_logo: companyLogo,
+        smtp_user: smtpUser,
+        ...(smtpPass.trim() ? { smtp_pass: smtpPass.trim() } : {})
       });
+      setSmtpPass('');
 
       const res = await api.triggerReportCycle({
         report_email: reportEmail,
@@ -468,10 +480,17 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
       });
 
       setCycleResult(res);
-      setReportFeedback({
-        type: 'success',
-        message: `${res.isWeekly ? 'Relatório Semanal (7 dias)' : 'Resumo Diário'} gerado com sucesso! Dados consolidados e enviados para ${res.recipient}.`
-      });
+      if (res?.emailSent === false) {
+        setReportFeedback({
+          type: 'error',
+          message: `Relatório gerado, mas o e-mail NÃO foi enviado: ${res.sendError || 'configure o e-mail remetente e a Senha de App abaixo.'}`
+        });
+      } else {
+        setReportFeedback({
+          type: 'success',
+          message: `${res.isWeekly ? 'Relatório Semanal (7 dias)' : 'Resumo Diário'} gerado e enviado com sucesso para ${res.recipient}!`
+        });
+      }
       if (onRefresh) onRefresh();
     } catch (err) {
       setReportFeedback({
@@ -533,6 +552,9 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
         <h2 className="text-3xl font-black tracking-tighter text-white">Configurações e Assinatura</h2>
         <p className="text-sm font-medium text-text-muted mt-2">Gerencie seus custos de hora máquina e escolha seu plano</p>
       </div>
+
+      {/* Central de Automação Local (App Windows / SaaS) */}
+      <DesktopAutomationPanel onOpenWizard={onOpenDesktopWizard} />
 
       {/* Plans Section */}
       <section className="space-y-8">
@@ -700,14 +722,16 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
                 </div>
                 <label className="border-2 border-dashed border-white/10 hover:border-accent-cyan/50 bg-white/5 rounded-2xl p-6 flex flex-col items-center justify-center gap-3 cursor-pointer transition-all min-h-[140px] group relative">
                   <input type="file" className="hidden" accept="image/*" onChange={handleLogoUpload} />
-                  <img 
-                    src={companyLogo || '/favicon.svg'} 
-                    alt="Logo Ativa" 
-                    onError={(e) => { e.currentTarget.src = '/favicon.svg'; }}
-                    className="max-h-20 object-contain p-1 transition-transform group-hover:scale-105" 
-                  />
+                  {companyLogo && (
+                    <img 
+                      src={companyLogo} 
+                      alt="Logo Ativa" 
+                      onError={(e) => { e.currentTarget.onerror = null; e.currentTarget.style.display = 'none'; }}
+                      className="max-h-20 object-contain p-1 transition-transform group-hover:scale-105" 
+                    />
+                  )}
                   <span className="text-[11px] font-semibold text-text-muted group-hover:text-accent-cyan transition-colors text-center">
-                    {companyLogo ? 'Logo do cliente ativa — Clique para alterar imagem' : 'Logo padrão ativa — Clique para enviar a logo da sua empresa'}
+                    {companyLogo ? 'Logo do cliente ativa — Clique para alterar imagem' : 'Nenhuma logo enviada — Clique para enviar a logo da sua empresa'}
                   </span>
                 </label>
               </div>
@@ -1002,9 +1026,15 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
                         {cycleResult.isWeekly ? 'Resultado Semanal (7 Dias)' : 'Resultado do Ciclo Executado'}
                       </span>
                     </div>
-                    <span className="text-xs bg-accent-cyan/20 text-accent-cyan font-bold px-3 py-1 rounded-full border border-accent-cyan/30 flex items-center gap-1">
-                      <CheckCircle2 size={12} /> Concluído
-                    </span>
+                    {cycleResult.emailSent === false ? (
+                      <span className="text-xs bg-amber-500/20 text-amber-400 font-bold px-3 py-1 rounded-full border border-amber-500/30 flex items-center gap-1">
+                        <AlertCircle size={12} /> E-mail Pendente (SMTP)
+                      </span>
+                    ) : (
+                      <span className="text-xs bg-accent-cyan/20 text-accent-cyan font-bold px-3 py-1 rounded-full border border-accent-cyan/30 flex items-center gap-1">
+                        <CheckCircle2 size={12} /> E-mail Enviado
+                      </span>
+                    )}
                   </div>
 
                   <p className="text-xs text-text-muted">{cycleResult.summary}</p>
@@ -1083,6 +1113,54 @@ export function Settings({ user, onRefresh, isTrialExpired }) {
                     >
                       {savingReports ? 'Salvando...' : 'Salvar'}
                     </button>
+                  </div>
+                </div>
+
+                {/* Configuração SMTP Gmail (Remetente do disparo automático) */}
+                <div className="pt-4 mt-4 border-t border-white/10 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Mail size={15} className="text-accent-cyan" />
+                      <span className="text-xs font-bold uppercase tracking-wider text-white">Conta Gmail para Envio Automático (SMTP)</span>
+                    </div>
+                    {user?.smtp_configured ? (
+                      <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                        ✅ SMTP Configurado
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                        ⚠️ SMTP Não Configurado
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-text-muted leading-relaxed">
+                    Para o envio real às 18:00 funcionar no servidor local, informe o Gmail remetente e uma <strong>Senha de App</strong> de 16 caracteres (em Conta Google &gt; Segurança &gt; Verificação em duas etapas &gt; Senhas de app).
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-bold uppercase tracking-wider text-text-muted flex items-center gap-1.5">
+                        <Mail size={12} /> Gmail Remetente
+                      </label>
+                      <input
+                        type="email"
+                        value={smtpUser}
+                        onChange={(e) => setSmtpUser(e.target.value)}
+                        placeholder="envio.oficina@gmail.com"
+                        className="w-full bg-white/5 border border-border px-3.5 py-2.5 rounded-xl outline-none focus:border-accent-cyan/50 text-white text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-bold uppercase tracking-wider text-text-muted flex items-center gap-1.5">
+                        <KeyRound size={12} /> Senha de App (16 dígitos)
+                      </label>
+                      <input
+                        type="password"
+                        value={smtpPass}
+                        onChange={(e) => setSmtpPass(e.target.value)}
+                        placeholder={user?.smtp_configured ? '•••• •••• •••• •••• (Salva — digite para alterar)' : 'abcd efgh ijkl mnop'}
+                        className="w-full bg-white/5 border border-border px-3.5 py-2.5 rounded-xl outline-none focus:border-accent-cyan/50 text-white text-xs font-mono"
+                      />
+                    </div>
                   </div>
                 </div>
               </div>

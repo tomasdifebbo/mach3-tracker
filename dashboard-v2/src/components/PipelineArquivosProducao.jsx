@@ -70,17 +70,6 @@ export function PipelineArquivosProducao({ jobs = [], routers = [], user }) {
   const [isFichaModalOpen, setIsFichaModalOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  useEffect(() => {
-    if (!isFullscreen) return undefined;
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape' && !isFichaModalOpen && !batchModalFile) {
-        setIsFullscreen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isFullscreen, isFichaModalOpen, batchModalFile]);
-
   // Checklist interativo para o operador dar OK nos arquivos concluídos
   const [fileChecklist, setFileChecklist] = useState(() => {
     try {
@@ -100,6 +89,17 @@ export function PipelineArquivosProducao({ jobs = [], routers = [], user }) {
   const [batchModalFile, setBatchModalFile] = useState(null);
   const [batchQtyInput, setBatchQtyInput] = useState(1);
   const [isSavingBatch, setIsSavingBatch] = useState(false);
+
+  useEffect(() => {
+    if (!isFullscreen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && !isFichaModalOpen && !batchModalFile) {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreen, isFichaModalOpen, batchModalFile]);
 
   const getCurrentShiftOperator = useCallback(() => resolveShiftOperator({ user }), [user]);
 

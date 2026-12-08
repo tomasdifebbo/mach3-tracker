@@ -171,3 +171,43 @@ test('jobFolderService ignores cod/isopor generic segments and sanitizes broken 
     const validDt = sanitizeMach3Timestamp('2026-11-22T12:15:00Z', { minBoundDate: startDt, fallbackDate: fallbackNow });
     assert.equal(validDt.toISOString(), '2026-11-22T12:15:00.000Z');
 });
+
+test('executeReportCycle does not mark sent when SMTP is absent and does not overwrite last_daily_report_at on idle trigger', async () => {
+    const { executeReportCycle } = require('../services/reportService');
+    const origQuery = pool.query;
+    const origUser = process.env.EMAIL_USER;
+    const origPass = process.env.EMAIL_PASS;
+    delete process.env.EMAIL_USER;
+    delete process.env.EMAIL_PASS;
+
+    const executedSql = [];
+    try {
+        pool.query = async (sql) => {
+            executedSql.push(sql);
+            if (sql.includes('FROM users WHERE id = $1')) {
+                return {
+                    rows: [{
+                        id: 77,
+                        email: 'owner@teste.com',
+                        report_email: 'owner@teste.com',
+                        costPerHour: 50,
+                        plannedHours: 8,
+                        company_legal_name: 'Oficina Teste'
+                    }]
+                };
+            }
+            return { rows: [] };
+        };
+
+        const res = await executeReportCycle(77, { triggerType: 'idle' });
+        assert.equal(res.emailSent, false);
+        assert.equal(res.smtpConfigured, false);
+        assert.ok(res.sendError);
+        assert.equal(executedSql.some(s => s.includes('last_daily_report_at')), false);
+        assert.equal(executedSql.some(s => s.includes('last_idle_alert_at')), true);
+    } finally {
+        pool.query = origQuery;
+        if (origUser !== undefined) process.env.EMAIL_USER = origUser;
+        if (origPass !== undefined) process.env.EMAIL_PASS = origPass;
+    }
+});

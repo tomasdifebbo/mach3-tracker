@@ -210,7 +210,9 @@ class RoboNotificador:
                 self.pending.append((title, message, on_click, play_sound, eff_action, sound_kind, eff_accent))
                 return
             # Já está na tela: só troca a fala e renova tempo na tela
-            self.title, self.message, self.on_click = title, message, on_click
+            clean_title = title if "mark" in (title or "").lower() else f"Mark • {title}"
+            clean_msg = message if "mark" in (message or "").lower() else f"Olá, eu sou o Mark!\n{message}"
+            self.title, self.message, self.on_click = clean_title, clean_msg, on_click
             self.action_label = eff_action
             self.accent_color = eff_accent
             self.sound_kind = sound_kind or "chegada"
@@ -234,7 +236,9 @@ class RoboNotificador:
 
     # ---- ciclo de vida
     def _start(self, title, message, on_click, play_sound):
-        self.title, self.message, self.on_click = title, message, on_click
+        clean_title = title if "mark" in (title or "").lower() else f"Mark • {title}"
+        clean_msg = message if "mark" in (message or "").lower() else f"Olá, eu sou o Mark!\n{message}"
+        self.title, self.message, self.on_click = clean_title, clean_msg, on_click
         self.hover = False
         self.balloon_hover = False
         self.close_hover = False

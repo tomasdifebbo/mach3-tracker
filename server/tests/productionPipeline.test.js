@@ -103,17 +103,19 @@ test('scopeFileKey and unscopeFileKey isolate multi-tenant keys cleanly', () => 
     assert.equal(customBatches[0].status, 'em_andamento');
 });
 
-test('classifyFileExecutions counts only cuts matching previous average duration and flags stop/reload errors', () => {
+test('classifyFileExecutions counts only cuts over 80% of predicted duration and flags <=80% as errors', () => {
     const runs = [
-        { id: 1, start_time: '2026-11-17T18:01:30Z', end_time: '2026-11-17T18:12:40Z', duration_minutes: 11.17, estimated_minutes: 10.18 },
-        { id: 2, start_time: '2026-11-17T18:31:28Z', end_time: '2026-11-17T18:32:35Z', duration_minutes: 1.12, estimated_minutes: 10.18 },
-        { id: 3, start_time: '2026-11-17T18:32:51Z', end_time: '2026-11-17T18:41:20Z', duration_minutes: 8.48, estimated_minutes: 10.18 }
+        { id: 1, start_time: '2026-11-17T18:01:30Z', end_time: '2026-11-17T18:12:40Z', duration_minutes: 11.17, estimated_minutes: 10.18 }, // 109.7% -> valid (+1)
+        { id: 2, start_time: '2026-11-17T18:31:28Z', end_time: '2026-11-17T18:32:35Z', duration_minutes: 1.12, estimated_minutes: 10.18 },  // 11.0% -> error
+        { id: 3, start_time: '2026-11-17T18:32:51Z', end_time: '2026-11-17T18:41:20Z', duration_minutes: 8.48, estimated_minutes: 10.18 },  // 83.3% (>80%) -> valid (+1)
+        { id: 4, start_time: '2026-11-17T18:45:00Z', end_time: '2026-11-17T18:52:48Z', duration_minutes: 7.80, estimated_minutes: 10.18 }   // 76.6% (<=80%) -> error
     ];
     const res = classifyFileExecutions(runs, 10.18);
     assert.equal(res.validExecs.length, 2);
-    assert.equal(res.errorExecs.length, 1);
-    assert.equal(res.errorExecs[0].id, 2);
+    assert.equal(res.errorExecs.length, 2);
+    assert.deepEqual(res.errorExecs.map(e => e.id).sort((a, b) => a - b), [2, 4]);
     assert.equal(res.errorExecs[0].isOpError, true);
+    assert.equal(res.errorExecs[0].quantity, 0);
 
     // Multiple short stops before any full cut completes should all be flagged as operational errors
     const abortedOnly = [
@@ -199,4 +201,41 @@ test('generateGCodePreviewSvg creates compact top-down SVG and matchFolderDocsFo
     );
     assert.equal(isopor1Matches[0].name, 'isopor 100mm chapa 1.jpg');
     assert.equal(isopor1Matches[0].exactSheetMatch, true);
+});
+
+test('getProductionPipeline deduplicates concurrent calls, caches post-completion, and respects invalidation', async () => {
+    const { getProductionPipeline, invalidatePipelineCache } = require('../production_pipeline');
+    const testUserId = 99988;
+    invalidatePipelineCache(testUserId);
+
+    let userQueries = 0;
+    const mockPool = {
+        query: async (sql) => {
+            if (sql.includes('FROM users WHERE id =')) {
+                userQueries++;
+                await new Promise(r => setTimeout(r, 25));
+                return { rows: [{ pipeline_local_root: '', pipeline_cloud_root: '' }] };
+            }
+            if (sql.includes('FROM pipeline_live_snapshot')) {
+                return { rows: [{ snapshot_data: { jobs: [], cadPreparar: [], aspirePreparar: [], gcodeProntos: [], gcodeFeitos: [] } }] };
+            }
+            return { rows: [] };
+        }
+    };
+
+    const [a, b] = await Promise.all([
+        getProductionPipeline(mockPool, false, { userId: testUserId }),
+        getProductionPipeline(mockPool, false, { userId: testUserId })
+    ]);
+    assert.equal(a, b);
+    assert.equal(userQueries, 1);
+
+    const c = await getProductionPipeline(mockPool, false, { userId: testUserId });
+    assert.equal(c, a);
+    assert.equal(userQueries, 1);
+
+    invalidatePipelineCache(testUserId);
+    await getProductionPipeline(mockPool, false, { userId: testUserId });
+    assert.equal(userQueries, 2);
+    invalidatePipelineCache(testUserId);
 });

@@ -10,6 +10,18 @@ const { resolveProjectFolder, sanitizeMach3Timestamp } = require('../services/jo
 
 const router = express.Router();
 
+const jobsListCache = new Map();
+const inFlightJobsFetch = new Map();
+const JOBS_CACHE_TTL_MS = 4000;
+
+function invalidateJobsCache(userId = null) {
+    if (userId !== null && userId !== undefined) {
+        jobsListCache.delete(String(userId));
+    } else {
+        jobsListCache.clear();
+    }
+}
+
 router.post('/api/jobs', authenticateToken, async (req, res) => {
     const body = req.body || {};
     const { file_name, folder, file_path, start_time, router_name, estimated_minutes } = body;
@@ -59,7 +71,7 @@ router.post('/api/jobs', authenticateToken, async (req, res) => {
         }
     }
 
-    const openJobs = (await pool.query('SELECT id, start_time FROM jobs WHERE "userId" = $1 AND end_time IS NULL AND (router_name = $2 OR router_name ILIKE $3 OR router_name LIKE \'%\\\\%\')', [userId, cleanRouterName || null, `%${cleanRouterName || ''}%`])).rows;
+    const openJobs = (await pool.query('SELECT id, start_time, estimated_minutes, router_name, quantity FROM jobs WHERE "userId" = $1 AND end_time IS NULL AND (router_name = $2 OR router_name ILIKE $3 OR router_name LIKE \'%\\\\%\')', [userId, cleanRouterName || null, `%${cleanRouterName || ''}%`])).rows;
     for (const j of openJobs) {
         const prevStart = new Date(j.start_time);
         if (dt > prevStart) {
@@ -68,12 +80,16 @@ router.post('/api/jobs', authenticateToken, async (req, res) => {
                 await pool.query('DELETE FROM operator_time_logs WHERE job_id = $1 AND "userId" = $2', [j.id, userId]);
                 await pool.query('DELETE FROM jobs WHERE id = $1', [j.id]);
             } else {
-                await pool.query('UPDATE jobs SET end_time = $1, duration_minutes = $2 WHERE id = $3', [dt.toISOString(), duration, j.id]);
+                const jIsLaser = String(j.router_name || '').toLowerCase().includes('laser');
+                const jEst = parseFloat(j.estimated_minutes) || 0;
+                const validEst = (jEst > 0 && !(jIsLaser && Math.abs(jEst - 5.5) < 0.01)) ? jEst : 0;
+                const resolvedQty = (validEst > 0 && duration <= validEst * 0.80) ? 0 : Math.max(1, parseInt(j.quantity, 10) || 1);
+                await pool.query('UPDATE jobs SET end_time = $1, duration_minutes = $2, completed_by_m102 = FALSE, quantity = $3 WHERE id = $4', [dt.toISOString(), duration, resolvedQty, j.id]);
                 await pool.query('UPDATE operator_time_logs SET end_time = $1, duration_minutes = $2 WHERE job_id = $3 AND "userId" = $4', [dt.toISOString(), parseFloat(duration.toFixed(2)), j.id, userId]);
             }
         } else {
             const fallbackEnd = new Date(prevStart.getTime() + 1000).toISOString();
-            await pool.query('UPDATE jobs SET end_time = $1, duration_minutes = 0.01 WHERE id = $2', [fallbackEnd, j.id]);
+            await pool.query('UPDATE jobs SET end_time = $1, duration_minutes = 0.01, quantity = 0 WHERE id = $2', [fallbackEnd, j.id]);
             await pool.query('UPDATE operator_time_logs SET end_time = $1, duration_minutes = 0.01 WHERE job_id = $2 AND "userId" = $3', [fallbackEnd, j.id, userId]);
         }
     }
@@ -107,17 +123,17 @@ router.post('/api/jobs', authenticateToken, async (req, res) => {
     }
 
     let estMin = estimated_minutes ? parseFloat(estimated_minutes) : null;
-    if (!estMin && router_name) {
-        const isLaser = router_name.toLowerCase().includes('laser');
-        const cleanName = router_name.replace(/ruida/i, '').replace(/co2|co₂/i, '').trim();
+    if (!estMin && cleanFileName) {
+        const isLaser = String(router_name || '').toLowerCase().includes('laser');
         const recentEst = (await pool.query(
             `SELECT estimated_minutes FROM jobs 
              WHERE "userId" = $1 
-             AND (router_name ILIKE $2 OR router_name ILIKE $3 OR ($4 = true AND router_name ILIKE '%laser%')) 
+             AND LOWER(TRIM(file_name)) = LOWER(TRIM($2))
              AND estimated_minutes IS NOT NULL 
              AND estimated_minutes > 0 
+             AND ($3 = false OR estimated_minutes <> 5.5)
              ORDER BY start_time DESC LIMIT 1`,
-            [userId, `%${router_name}%`, `%${cleanName}%`, isLaser]
+            [userId, cleanFileName, isLaser]
         )).rows[0];
 
         if (recentEst && recentEst.estimated_minutes) {
@@ -236,6 +252,7 @@ router.post('/api/jobs', authenticateToken, async (req, res) => {
         }
     }
 
+    invalidateJobsCache(userId);
     res.json({ id: result.rows[0].id, success: true });
 });
 
@@ -271,10 +288,19 @@ router.patch('/api/jobs/latest', authenticateToken, async (req, res) => {
     if (durationMinutes < 0.4) {
         await pool.query('DELETE FROM operator_time_logs WHERE "userId" = $1 AND (job_id = $2 OR start_time = $3)', [userId, row.id, row.start_time]);
         await pool.query('DELETE FROM jobs WHERE id = $1', [row.id]);
+        invalidateJobsCache(userId);
         return res.json({ id: row.id, deleted: true });
     }
 
-    await pool.query('UPDATE jobs SET end_time = $1, duration_minutes = $2 WHERE id = $3', [dt.toISOString(), durationMinutes, row.id]);
+    const rowEst = parseFloat(row.estimated_minutes) || 0;
+    const validEst = (rowEst > 0 && !(isLaser && Math.abs(rowEst - 5.5) < 0.01)) ? rowEst : 0;
+    const isValidByTime = validEst > 0 ? (durationMinutes > validEst * 0.80) : (durationMinutes > 0);
+    const resolvedQty = isValidByTime ? Math.max(1, parseInt(row.quantity, 10) || 1) : 0;
+
+    await pool.query(
+        'UPDATE jobs SET end_time = $1, duration_minutes = $2, completed_by_m102 = $3, quantity = $4 WHERE id = $5',
+        [dt.toISOString(), durationMinutes, !isLaser, resolvedQty, row.id]
+    );
     
     // Auto-sync Kanban card: doing/todo -> done
     autoSyncKanban(userId, row.file_name, row.folder, router_name, 'done');
@@ -394,6 +420,7 @@ router.patch('/api/jobs/latest', authenticateToken, async (req, res) => {
         console.error('[PUSH TRIGGER ERROR]:', pushErr);
     }
 
+    invalidateJobsCache(userId);
     res.json({ id: row.id, duration_minutes: durationMinutes, success: true });
 });
 
@@ -432,8 +459,28 @@ router.get('/api/jobs/completed-updates', authenticateSyncOrToken, async (req, r
 });
 
 router.get('/api/jobs', authenticateToken, async (req, res) => {
-    await closeStaleJobs(req.user.id);
-    const jobs = (await pool.query('SELECT * FROM jobs WHERE "userId" = $1 ORDER BY id DESC', [req.user.id])).rows;
+    const cacheKey = String(req.user.id);
+    const cached = jobsListCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts < JOBS_CACHE_TTL_MS)) {
+        return res.json(cached.rows);
+    }
+
+    if (inFlightJobsFetch.has(cacheKey)) {
+        const rows = await inFlightJobsFetch.get(cacheKey);
+        return res.json(rows);
+    }
+
+    const fetchPromise = (async () => {
+        await closeStaleJobs(req.user.id, { throttleMs: 60000 });
+        const rows = (await pool.query('SELECT * FROM jobs WHERE "userId" = $1 ORDER BY id DESC', [req.user.id])).rows;
+        jobsListCache.set(cacheKey, { rows, ts: Date.now() });
+        return rows;
+    })().finally(() => {
+        inFlightJobsFetch.delete(cacheKey);
+    });
+
+    inFlightJobsFetch.set(cacheKey, fetchPromise);
+    const jobs = await fetchPromise;
     res.json(jobs);
 });
 
@@ -468,7 +515,11 @@ router.patch('/api/jobs/:id', authenticateToken, async (req, res) => {
     if (max_y !== undefined) { fields.push(`max_y = $${idx++}`); values.push(max_y ? parseFloat(max_y) : null); }
     if (bounding_area_m2 !== undefined) { fields.push(`bounding_area_m2 = $${idx++}`); values.push(bounding_area_m2 ? parseFloat(bounding_area_m2) : null); }
     if (operator_name !== undefined) { fields.push(`operator_name = $${idx++}`); values.push(operator_name); }
-    if (req.body.quantity !== undefined) { fields.push(`quantity = $${idx++}`); values.push(req.body.quantity ? parseInt(req.body.quantity) : 1); }
+    if (req.body.quantity !== undefined) {
+        const parsedQty = parseInt(req.body.quantity, 10);
+        fields.push(`quantity = $${idx++}`);
+        values.push(!isNaN(parsedQty) && parsedQty >= 0 ? parsedQty : 1);
+    }
 
     if (fields.length === 0) return res.status(400).json({ error: "No fields to update" });
     values.push(req.params.id, req.user.id);
@@ -494,6 +545,7 @@ router.patch('/api/jobs/:id', authenticateToken, async (req, res) => {
                 );
             }
         }
+        invalidateJobsCache(req.user.id);
         res.json({ success: true, job: updatedJob });
     } else {
         res.status(404).json({ error: "Job not found" });
@@ -520,7 +572,10 @@ router.delete('/api/jobs/:id', authenticateToken, async (req, res) => {
     );
 
     const result = await pool.query('DELETE FROM jobs WHERE id = $1 AND "userId" = $2', [req.params.id, req.user.id]);
-    if (result.rowCount > 0) res.json({ success: true });
+    if (result.rowCount > 0) {
+        invalidateJobsCache(req.user.id);
+        res.json({ success: true });
+    }
     else res.status(404).json({ error: "Job not found" });
 });
 

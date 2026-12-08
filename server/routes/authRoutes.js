@@ -192,9 +192,9 @@ router.post('/api/auth/reset', authLimiter, async (req, res) => {
 });
 
 router.get('/api/user/me', authenticateToken, async (req, res) => {
-    await closeStaleJobs(req.user.id);
+    await closeStaleJobs(req.user.id, { throttleMs: 60000 });
     const user = (await pool.query(
-        'SELECT id, email, plan, trial_expiry, payment_status, "costPerHour", "plannedHours", role, company_role, gerente_pin, supervisor_pin, webhook_url, features_override, company_logo, theme, report_email, daily_report, idle_alert, weekly_report, plan_renewal, company_legal_name, cnpj_cpf, billing_email, default_day_operator, default_night_operator, pipeline_local_root, pipeline_cloud_root, pipeline_batches FROM users WHERE id = $1',
+        'SELECT id, email, plan, trial_expiry, payment_status, "costPerHour", "plannedHours", role, company_role, gerente_pin, supervisor_pin, webhook_url, features_override, company_logo, theme, report_email, daily_report, idle_alert, weekly_report, plan_renewal, company_legal_name, cnpj_cpf, billing_email, default_day_operator, default_night_operator, pipeline_local_root, pipeline_cloud_root, pipeline_batches, smtp_user, smtp_pass FROM users WHERE id = $1',
         [req.user.id]
     )).rows[0];
     if (!user) return res.status(404).json({ error: "Usuário não encontrado" });
@@ -214,13 +214,18 @@ router.get('/api/user/me', authenticateToken, async (req, res) => {
     const features = getEffectiveFeatures(user.plan, user.features_override);
     const has_gerente_pin = !!(user.gerente_pin && user.gerente_pin.trim());
     const has_supervisor_pin = !!(user.supervisor_pin && user.supervisor_pin.trim());
+    const envEmailUser = (process.env.EMAIL_USER || '').trim();
+    const envEmailPass = (process.env.EMAIL_PASS || '').trim();
+    const smtp_configured = Boolean((user.smtp_user && user.smtp_pass) || (envEmailUser && envEmailPass));
+    const smtp_user = (user.smtp_user || envEmailUser || '').trim();
 
-    // Never expose stored PIN hashes/values to the client
+    // Never expose stored PIN hashes/values or SMTP passwords to the client
     const safeUser = { ...user };
     delete safeUser.gerente_pin;
     delete safeUser.supervisor_pin;
+    delete safeUser.smtp_pass;
 
-    res.json({ ...safeUser, has_gerente_pin, has_supervisor_pin, settings, features });
+    res.json({ ...safeUser, smtp_user, smtp_configured, has_gerente_pin, has_supervisor_pin, settings, features });
 });
 
 router.patch('/api/user/settings', authenticateToken, async (req, res) => {
@@ -402,7 +407,7 @@ router.patch('/api/user/profile-pins', authenticateToken, async (req, res) => {
 // Report Automation Settings
 router.post('/api/user/report-settings', authenticateToken, async (req, res) => {
     try {
-        const { company_logo, theme, report_email, daily_report, idle_alert, weekly_report } = req.body || {};
+        const { company_logo, theme, report_email, daily_report, idle_alert, weekly_report, smtp_user, smtp_pass } = req.body || {};
         const updates = [];
         const values = [];
         let idx = 1;
@@ -430,6 +435,23 @@ router.post('/api/user/report-settings', authenticateToken, async (req, res) => 
         if (weekly_report !== undefined) {
             updates.push(`weekly_report = $${idx++}`);
             values.push(Boolean(weekly_report));
+        }
+        if (smtp_user !== undefined) {
+            const cleanSmtpUser = smtp_user === null ? null : String(smtp_user).trim().toLowerCase();
+            updates.push(`smtp_user = $${idx++}`);
+            values.push(cleanSmtpUser || null);
+        }
+        if (smtp_pass !== undefined) {
+            if (smtp_pass === null) {
+                updates.push(`smtp_pass = $${idx++}`);
+                values.push(null);
+            } else {
+                const cleanSmtpPass = String(smtp_pass).replace(/\s+/g, '').trim();
+                if (cleanSmtpPass.length > 0) {
+                    updates.push(`smtp_pass = $${idx++}`);
+                    values.push(cleanSmtpPass);
+                }
+            }
         }
 
         if (updates.length > 0) {
@@ -502,7 +524,7 @@ router.patch('/api/user/workshop-config', authenticateToken, async (req, res) =>
 // Trigger Report Cycle ("Faça o Ciclo")
 router.post('/api/user/trigger-report-cycle', authenticateToken, async (req, res) => {
     try {
-        const result = await executeReportCycle(req.user.id, req.body);
+        const result = await executeReportCycle(req.user.id, { ...(req.body || {}), triggerType: 'manual' });
         res.json(result);
     } catch (err) {
         console.error('[TRIGGER REPORT CYCLE ERROR]', err);

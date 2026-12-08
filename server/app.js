@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
+const zlib = require('zlib');
 const { DOMAIN, EXTRA_CORS_ORIGINS } = require('./config/constants');
 const { securityHeaders, isOriginAllowed } = require('./middleware/security');
 
@@ -44,8 +45,58 @@ function createApp() {
     app.use(express.json({ limit: '10mb' }));
     app.use(express.urlencoded({ extended: true }));
 
+    // Lightweight gzip compression for large JSON payloads (e.g. /api/jobs, /api/arquivos-producao)
+    app.use((req, res, next) => {
+        const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+        if (!acceptEnc.includes('gzip')) return next();
+
+        const originalJson = res.json.bind(res);
+        res.json = (body) => {
+            if (res.headersSent) return res;
+            let jsonStr;
+            try {
+                jsonStr = JSON.stringify(body);
+            } catch {
+                return originalJson(body);
+            }
+            if (!jsonStr || jsonStr.length < 4096) {
+                return originalJson(body);
+            }
+            zlib.gzip(Buffer.from(jsonStr, 'utf8'), (err, gz) => {
+                if (err || res.headersSent) return originalJson(body);
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Vary', 'Accept-Encoding');
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                res.send(gz);
+            });
+            return res;
+        };
+        next();
+    });
+
     // Fast healthcheck endpoint
     app.get('/health', (req, res) => res.status(200).send('OK'));
+
+    // Download oficial do instalador Windows (.exe) do App Desktop SaaS
+    app.get('/api/desktop/download', (req, res) => {
+        const externalUrl = (process.env.DESKTOP_INSTALLER_URL || '').trim();
+        if (externalUrl && /^https?:\/\//i.test(externalUrl)) {
+            return res.redirect(302, externalUrl);
+        }
+        const distDir = path.join(__dirname, '..', 'desktop', 'dist');
+        if (fs.existsSync(distDir)) {
+            const installer = fs.readdirSync(distDir)
+                .filter((f) => f.toLowerCase().endsWith('.exe') && f.toLowerCase().includes('setup'))
+                .sort()
+                .pop();
+            if (installer) {
+                return res.download(path.join(distDir, installer), installer);
+            }
+        }
+        return res.status(404).json({
+            error: 'Instalador Windows ainda não publicado neste servidor. Configure DESKTOP_INSTALLER_URL no Railway.'
+        });
+    });
 
     const publicDir = fs.existsSync(path.join(__dirname, 'public', 'index.html'))
         ? path.join(__dirname, 'public')
